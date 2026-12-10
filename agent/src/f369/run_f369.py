@@ -912,6 +912,9 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "price": lead_c.low if side == "low" else lead_c.high,
                 "level_price": lvl_val,
                 "time_ny": t_ny,
+                "timestamp": lead_c.timestamp.isoformat(),
+                "direction": direction,
+                "strategy_point": pool_label,
                 "title": f"{direction.title()} {pool_label} SMT at {t_ny} ET: {took_str} took {pool_label}, {fail_str} did not",
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
@@ -986,70 +989,166 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "price": lead_c.low if side == "low" else lead_c.high,
                         "level_price": lvl_90_val,
                         "time_ny": t_ny,
+                        "timestamp": lead_c.timestamp.isoformat(),
+                        "direction": direction,
+                        "strategy_point": f"{cyc_label} {side} ({prev_hm})",
                         "title": f"90m {direction} SMT at {t_ny} ET: {took_str} took the {cyc_label} {side} ({prev_hm}), {fail_str} did not",
                         "tv_symbol": meta["tv_symbol"],
                         "tv_url": meta["tv_url"],
                         "candles": _mini_candles(bars_15m.get(lead_sym) or []),
                     })
 
-    # 3. 1m SMR & CISD confirmations per market
-    nq_1m = (bars_1m.get("NQ=F") or [])[-60:]
-    es_1m = (bars_1m.get("ES=F") or [])[-60:]
-    ym_1m = (bars_1m.get("YM=F") or [])[-60:]
-    smr_pairs = [
-        ("NQ=F", nq_1m, es_1m),
-        ("ES=F", es_1m, ym_1m),
-        ("YM=F", ym_1m, nq_1m),
-    ]
-    for sym, primary, peer in smr_pairs:
-        if len(primary) < 6 or len(peer) < 6:
-            continue
-        meta = _TV_META[sym]
-        try:
-            smr_res = detect_smr(primary, peer)
-            if smr_res.confirmed:
-                last_c = primary[-1]
-                t_ny = last_c.ny_timestamp().strftime("%H:%M")
-                detected.append({
-                    "id": f"{ny_date_str}:SMR:{sym}:{t_ny}",
-                    "tag": "SMR",
-                    "symbol": sym,
-                    "symbol_label": meta["label"],
-                    "pair": meta["short"],
-                    "timeframe": "1M",
-                    "price": last_c.close,
-                    "level_price": last_c.close,
-                    "time_ny": t_ny,
-                    "title": f"SMR (1m body-close) formed on {meta['label']} @ {last_c.close:,.2f} — drop to 15s on TradingView if 1m stop is too wide",
-                    "tv_symbol": meta["tv_symbol"],
-                    "tv_url": meta["tv_url"],
-                    "candles": _mini_candles(primary),
-                })
-        except Exception:
-            pass
+    # 3. 1m SMR & CISD confirmations per market — STRICTLY gated behind an active SMT
+    with _STAGE_ALERTS_LOCK:
+        history_smts = [
+            dict(item) for item in _STAGE_ALERTS_HISTORY
+            if item.get("tag") == "SMT" and str(item.get("id", "")).startswith(f"{ny_date_str}:SMT:")
+        ]
+    smt_candidates_by_id: dict[str, dict[str, Any]] = {}
+    for item in history_smts + [d for d in detected if d.get("tag") == "SMT"]:
+        smt_candidates_by_id[item["id"]] = item
 
-        try:
-            cisd_res = detect_cisd(primary, primary[-2], primary[-1])
-            if cisd_res.confirmed:
-                last_c = primary[-1]
-                t_ny = last_c.ny_timestamp().strftime("%H:%M")
-                detected.append({
-                    "id": f"{ny_date_str}:CISD:{sym}:{t_ny}",
-                    "tag": "CISD",
-                    "symbol": sym,
-                    "symbol_label": meta["label"],
-                    "pair": meta["short"],
-                    "timeframe": "1M",
-                    "price": last_c.close,
-                    "level_price": last_c.close,
-                    "time_ny": t_ny,
-                    "title": f"CISD (1m Body) formed on {meta['label']} @ {last_c.close:,.2f} — 15s refinement on TradingView only if 1m stop is too wide",
-                    "tv_symbol": meta["tv_symbol"],
-                    "tv_url": meta["tv_url"],
-                    "candles": _mini_candles(primary),
-                })
-        except Exception:
-            pass
+    active_smts: list[tuple[datetime, str, str, str]] = []
+    for item in smt_candidates_by_id.values():
+        smt_ts: Optional[datetime] = None
+        raw_ts = item.get("timestamp")
+        if isinstance(raw_ts, str) and raw_ts:
+            try:
+                smt_ts = datetime.fromisoformat(raw_ts)
+                if smt_ts.tzinfo is None:
+                    smt_ts = smt_ts.replace(tzinfo=timezone.utc)
+            except ValueError:
+                smt_ts = None
+        if smt_ts is None and item.get("time_ny"):
+            try:
+                hh, mm = map(int, str(item["time_ny"]).split(":")[:2])
+                smt_ts = datetime.combine(
+                    now_ny.date(),
+                    datetime.min.time().replace(hour=hh, minute=mm),
+                    tzinfo=SESSION_TZ,
+                ).astimezone(timezone.utc)
+            except Exception:
+                smt_ts = None
+        if smt_ts is None:
+            continue
+        smt_dir = str(item.get("direction") or "").lower()
+        if smt_dir not in ("bullish", "bearish"):
+            t_low = str(item.get("title", "")).lower()
+            if "bullish" in t_low:
+                smt_dir = "bullish"
+            elif "bearish" in t_low:
+                smt_dir = "bearish"
+            else:
+                continue
+        smt_sp = str(item.get("strategy_point") or item.get("pair") or "Key Pool")
+        smt_time_ny = str(item.get("time_ny") or smt_ts.astimezone(SESSION_TZ).strftime("%H:%M"))
+        active_smts.append((smt_ts, smt_dir, smt_sp, smt_time_ny))
+
+    active_smts.sort(key=lambda x: x[0], reverse=True)
+
+    if active_smts:
+        nq_1m = (bars_1m.get("NQ=F") or [])[-360:]
+        es_1m = (bars_1m.get("ES=F") or [])[-360:]
+        ym_1m = (bars_1m.get("YM=F") or [])[-360:]
+        smr_pairs = [
+            ("NQ=F", nq_1m, es_1m),
+            ("ES=F", es_1m, ym_1m),
+            ("YM=F", ym_1m, nq_1m),
+        ]
+        for sym, primary, peer in smr_pairs:
+            if len(primary) < 6 or len(peer) < 6:
+                continue
+            meta = _TV_META[sym]
+            smr_found = False
+            cisd_found = False
+            for smt_ts, smt_dir, smt_sp, smt_time_ny in active_smts:
+                if smr_found and cisd_found:
+                    break
+                post_idxs = [i for i, c in enumerate(primary) if c.timestamp >= smt_ts]
+                if not post_idxs:
+                    continue
+                smt_ref = f"{smt_sp} ({smt_time_ny} ET)"
+
+                if not smr_found:
+                    for idx in reversed(post_idxs):
+                        if idx < 2:
+                            continue
+                        c_end = primary[idx]
+                        peer_sub = [p for p in peer if p.timestamp <= c_end.timestamp]
+                        if len(peer_sub) < 2:
+                            continue
+                        try:
+                            smr_res = detect_smr(primary[: idx + 1], peer_sub)
+                            if smr_res.confirmed and (smr_res.divergence or "").lower() == smt_dir:
+                                t_ny = c_end.ny_timestamp().strftime("%H:%M")
+                                detected.append({
+                                    "id": f"{ny_date_str}:SMR:{sym}:{t_ny}",
+                                    "tag": "SMR",
+                                    "symbol": sym,
+                                    "symbol_label": meta["label"],
+                                    "pair": meta["short"],
+                                    "timeframe": "1M",
+                                    "price": c_end.close,
+                                    "level_price": c_end.close,
+                                    "time_ny": t_ny,
+                                    "direction": smt_dir,
+                                    "after_smt": smt_ref,
+                                    "title": f"{smt_dir.title()} SMR (1m body-close) on {meta['label']} @ {c_end.close:,.2f} after {smt_ref} SMT — drop to 15s on TradingView if 1m stop is too wide",
+                                    "tv_symbol": meta["tv_symbol"],
+                                    "tv_url": meta["tv_url"],
+                                    "candles": _mini_candles(primary),
+                                })
+                                smr_found = True
+                                break
+                        except Exception:
+                            pass
+
+                if not cisd_found:
+                    first_post = post_idxs[0]
+                    for idx in reversed(post_idxs):
+                        if idx < 1:
+                            continue
+                        break_c = primary[idx]
+                        if smt_dir == "bullish" and not break_c.is_bullish:
+                            continue
+                        if smt_dir == "bearish" and not (break_c.close < break_c.open):
+                            continue
+                        opp_c = None
+                        for j in range(idx - 1, max(-1, first_post - 2), -1):
+                            cand_opp = primary[j]
+                            if smt_dir == "bullish" and cand_opp.close < cand_opp.open:
+                                opp_c = cand_opp
+                                break
+                            if smt_dir == "bearish" and cand_opp.is_bullish:
+                                opp_c = cand_opp
+                                break
+                        if opp_c is None:
+                            continue
+                        try:
+                            cisd_res = detect_cisd(primary[: idx + 1], opp_c, break_c)
+                            if cisd_res.confirmed:
+                                t_ny = break_c.ny_timestamp().strftime("%H:%M")
+                                detected.append({
+                                    "id": f"{ny_date_str}:CISD:{sym}:{t_ny}",
+                                    "tag": "CISD",
+                                    "symbol": sym,
+                                    "symbol_label": meta["label"],
+                                    "pair": meta["short"],
+                                    "timeframe": "1M",
+                                    "price": break_c.close,
+                                    "level_price": cisd_res.break_level,
+                                    "time_ny": t_ny,
+                                    "direction": smt_dir,
+                                    "after_smt": smt_ref,
+                                    "title": f"{smt_dir.title()} CISD (1m Body) on {meta['label']} @ {break_c.close:,.2f} after {smt_ref} SMT — 15s refinement on TradingView only if 1m stop is too wide",
+                                    "tv_symbol": meta["tv_symbol"],
+                                    "tv_url": meta["tv_url"],
+                                    "candles": _mini_candles(primary),
+                                })
+                                cisd_found = True
+                                break
+                        except Exception:
+                            pass
 
     # Deduplicate, dispatch new alerts to SSE + Telegram, and merge into history
     newly_triggered: list[dict[str, Any]] = []
