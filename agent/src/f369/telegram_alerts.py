@@ -611,11 +611,28 @@ def send_stage_alert(event: dict) -> Dict[str, Any]:
         "CISD": "✅",
     }
     emoji = emoji_map.get(tag, "🔔")
+    rule_hint = ""
+    if tag == "SMT":
+        rule_hint = (
+            "\n<b>1m / 15s Rule:</b> Wait for 1m body-close SMR (BISI/SIBI) + CISD; "
+            "drop to 15s on TradingView only if 1m displacement is too fast or stop is too wide."
+        )
+    elif tag == "SMR":
+        rule_hint = (
+            "\n<b>1m / 15s Rule:</b> 1m body-close SMR confirmed — refine on 15s on TradingView "
+            "for tighter SMR/CISD/FVG only if 1m stop is too wide."
+        )
+    elif tag == "CISD":
+        rule_hint = (
+            "\n<b>1m / 15s Rule:</b> 1m body-close CISD confirmed — use 15s on TradingView "
+            "only if 1m stop is too wide."
+        )
 
     text = (
         f"<b>{emoji} CashMoney {html.escape(tag)} Alert</b>\n"
         f"<b>{title}</b>\n"
-        f"<b>Market:</b> {symbol_label} · <b>TF:</b> {timeframe} · <b>Price:</b> {price_str} · <b>NY:</b> {time_ny}\n"
+        f"<b>Market:</b> {symbol_label} · <b>TF:</b> {timeframe} · <b>Price:</b> {price_str} · <b>NY:</b> {time_ny}"
+        f"{rule_hint}\n"
         f"<b>Action:</b> <a href=\"{html.escape(tv_url)}\">Open {tv_symbol} on TradingView ↗</a>\n"
         f"<i>{_ny_now()}</i>"
     )
