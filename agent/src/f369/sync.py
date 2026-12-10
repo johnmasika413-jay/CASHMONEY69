@@ -7,7 +7,8 @@ Historical and real-time data are processed identically.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -28,25 +29,65 @@ class AlignedPair:
     both_present: bool
 
 
+@dataclass
+class AlignedTrio:
+    """Synchronized NQ (NAS100), ES (US500), and YM (US30) candles."""
+
+    timestamp_utc: datetime
+    timestamp_ny: datetime
+    nq: Optional[Candle]
+    es: Optional[Candle]
+    ym: Optional[Candle]
+    timeframe: Timeframe
+    all_present: bool
+
+
 class DataSynchronizer:
-    """Aligns NQ and ES candle streams by timestamp and timeframe."""
+    """Aligns NQ, ES, and YM candle streams by timestamp and timeframe."""
 
     def __init__(self) -> None:
         self.nq_candles: Dict[Timeframe, List[Candle]] = {tf: [] for tf in Timeframe}
         self.es_candles: Dict[Timeframe, List[Candle]] = {tf: [] for tf in Timeframe}
-        self._lock = field(default_factory=lambda: __import__("threading").Lock())
+        self.ym_candles: Dict[Timeframe, List[Candle]] = {tf: [] for tf in Timeframe}
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Ingestion
     # ------------------------------------------------------------------
     def add_candle(self, candle: Candle) -> None:
-        store = self.nq_candles if candle.instrument == Instrument.NQ else self.es_candles
-        store[candle.timeframe].append(candle)
-        store[candle.timeframe].sort(key=lambda c: c.timestamp)
+        if candle.instrument == Instrument.NQ:
+            store = self.nq_candles
+        elif candle.instrument == Instrument.ES:
+            store = self.es_candles
+        else:
+            store = self.ym_candles
+        with self._lock:
+            store[candle.timeframe].append(candle)
+            store[candle.timeframe].sort(key=lambda c: c.timestamp)
 
     def add_batch(self, candles: List[Candle]) -> None:
         for c in candles:
             self.add_candle(c)
+
+    def get_aligned_trio(
+        self, timeframe: Timeframe, target_ts: datetime, tolerance_seconds: int = 60
+    ) -> AlignedTrio:
+        """Return synchronized NQ, ES, YM candles closest to target_ts."""
+        nq_candle = self._closest(self.nq_candles.get(timeframe, []), target_ts, tolerance_seconds)
+        es_candle = self._closest(self.es_candles.get(timeframe, []), target_ts, tolerance_seconds)
+        ym_candle = self._closest(self.ym_candles.get(timeframe, []), target_ts, tolerance_seconds)
+        ref = nq_candle or es_candle or ym_candle
+        ts_ny = ref.ny_timestamp() if ref else datetime.utcnow().astimezone(SESSION_TZ)
+        ts_utc = ref.timestamp if ref else datetime.utcnow()
+        return AlignedTrio(
+            timestamp_utc=ts_utc,
+            timestamp_ny=ts_ny,
+            nq=nq_candle,
+            es=es_candle,
+            ym=ym_candle,
+            timeframe=timeframe,
+            all_present=(nq_candle is not None and es_candle is not None and ym_candle is not None),
+        )
 
     # ------------------------------------------------------------------
     # Alignment

@@ -582,6 +582,19 @@ export const api = {
     request<LabJob>("/api/research-lab/jobs", { method: "POST", body: JSON.stringify({ action, request: body }) }),
   getResearchLabJob: (id: string) => request<LabJob>(`/api/research-lab/jobs/${encodeURIComponent(id)}`),
   getPixelOffice: () => request<OfficeSnapshot>("/api/pixel-office"),
+  getMarketChart: (params: { symbol?: string; timeframe?: string } = {}) => {
+    const search = new URLSearchParams();
+    if (params.symbol) search.set("symbol", params.symbol);
+    if (params.timeframe) search.set("timeframe", params.timeframe);
+    const suffix = search.toString();
+    return request<MarketChartResponse>(
+      `/api/pixel-office/market-chart${suffix ? `?${suffix}` : ""}`,
+    );
+  },
+  postAlertsTest: () =>
+    request<{ ok: boolean; detail: string }>("/api/pixel-office/alerts/test", {
+      method: "POST",
+    }),
   updatePixelOffice: (action: "create" | "assign" | "complete" | "rank", arguments_: Record<string, unknown>) =>
     request<OfficeSnapshot>("/api/pixel-office/actions", { method: "POST", body: JSON.stringify({ action, arguments: arguments_ }) }),
   uploadFile,
@@ -913,6 +926,9 @@ export const api = {
       body: JSON.stringify({ broker }),
     }),
 };
+
+// --- Pixel Office alerts helpers ---
+export const postAlertsTest = () => api.postAlertsTest();
 
 // --- Scheduled research types ---
 
@@ -2306,10 +2322,88 @@ export interface ToolTrailItem {
   timestamp?: number;
 }
 
+export interface MarketChartCandle {
+  timestamp: string; // ISO, America/New_York
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface MarketChartZone {
+  type: string;
+  top: number;
+  bottom: number;
+  status: string;
+}
+
+export interface MarketChartMarker {
+  type: string;
+  confirmed?: boolean;
+  instrument?: string | null;
+  direction?: string | null;
+  strategy_point?: string | null;
+  price?: number | null;
+  time_ny?: string | null;
+  index?: number | null;
+  status?: string | null;
+  criteria?: string | null;
+}
+
+export interface MarketChartResponse {
+  symbol: string;
+  timeframe: string;
+  candles: MarketChartCandle[];
+  pdh: number | null;
+  pdl: number | null;
+  previous_day: string | null;
+  session_levels?: Record<string, number | null>;
+  current_price: number | null;
+  htf_bias: string;
+  zones: MarketChartZone[];
+  markers: MarketChartMarker[];
+  scan: Record<string, unknown>;
+}
+
 export interface OfficeSnapshot {
   mode: "manual_planning";
-  agents: { id: string; name: string; role: string; color: string; rank: "Operator" | "Senior" | "Lead"; load: number }[];
-  tasks: { id: string; title: string; description: string; priority: "low" | "normal" | "high"; assigned_to: string | null; status: "queued" | "assigned" | "completed"; result: string }[];
+  agents: {
+    id: string;
+    name: string;
+    role: string;
+    color: string;
+    rank: "Operator" | "Senior" | "Lead";
+    load: number;
+    status: string;
+    instructions: string;
+    task_status: { open: number; assigned: number; completed: number };
+    tasks: {
+      id: string;
+      title: string;
+      description: string;
+      priority: "low" | "normal" | "high";
+      assigned_to: string | null;
+      status: "queued" | "assigned" | "completed";
+      result: string;
+    }[];
+    role_description: string;
+    agent_output: string;
+    latest_log: {
+      level: string;
+      message: string;
+      timestamp: string;
+    } | null;
+  }[];
+  tasks: {
+    id: string;
+    title: string;
+    description: string;
+    priority: "low" | "normal" | "high";
+    assigned_to: string | null;
+    status: "queued" | "assigned" | "completed";
+    result: string;
+  }[];
 }
 
 export interface PaperPosition { symbol: string; qty: number; avg_cost: number }

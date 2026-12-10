@@ -7,7 +7,7 @@ Engine. Cannot independently halt a trade — only the Engine acts on the verdic
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ..bus import MessageBus
 from ..engine import engine

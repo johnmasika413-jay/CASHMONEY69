@@ -12,12 +12,13 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from .config import CONFIG, SESSION_TZ
+from .config import CONFIG, F369Config, RiskConfig, SESSION_TZ
 
 
 class Instrument(str, Enum):
     NQ = "NQ"
     ES = "ES"
+    YM = "YM"
 
 
 class Timeframe(str, Enum):
@@ -117,6 +118,7 @@ class PatternSignal:
     confirmation_status: ConfirmationStatus
     nq_candle: Optional[Candle] = None
     es_candle: Optional[Candle] = None
+    ym_candle: Optional[Candle] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -165,6 +167,10 @@ class Setup:
     cisd_signal: Optional[PatternSignal] = None
     fvg_signal: Optional[PatternSignal] = None
     liquidity_sweep: Optional[PatternSignal] = None
+    strategy_point: Optional[str] = None
+    dol_target: Optional[float] = None
+    dol_label: Optional[str] = None
+    partial_alert_sent: bool = False
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
     invalidation_reason: Optional[str] = None
@@ -287,8 +293,8 @@ class SharedContext:
                 else None
             ),
             "config": {
-                "cisd_require_body_close": self.config.strategy.cisd_require_body_close,
-                "fvg_require_zone_confirmation": self.config.strategy.fvg_require_zone_confirmation,
+                "cisd_require_body_close": self.config.cisd.structure_break_require_body_close,
+                "fvg_retest_allow_wick": self.config.fvg.retest_allow_wick,
             },
         }
 

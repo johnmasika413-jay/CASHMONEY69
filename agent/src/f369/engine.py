@@ -14,6 +14,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .bus import MessageBus
 from .config import CONFIG
+from .cycle_delivery import (
+    CycleUrgency,
+    CycleStateSnapshot,
+    get_current_cycle_state,
+    is_tertiary_30m_valid,
+    record_candle_for_cycles,
+    urgency_of_level,
+)
 from .models import (
     AlertAuthorized,
     BacktestResult,
@@ -57,6 +65,9 @@ class CentralEngine:
         self._alert_handler: Optional[Callable[[AlertAuthorized], Any]] = None
         self._setup_counter = 0
         self._lock = asyncio.Lock()
+        # Cycle delivery state tracking (Zeussy Time & Price)
+        self._cycle_state: Optional[CycleStateSnapshot] = None
+        self._last_cycle_eval: Optional[datetime] = None
 
         self.bus.subscribe("bias.established", self._on_bias)
         self.bus.subscribe("pattern.detected", self._on_pattern)
@@ -197,6 +208,93 @@ class CentralEngine:
                 await self._finalize_setup(setup)
 
     # ------------------------------------------------------------------
+    # Zeussy Time & Price — Cycle Delivery Integration
+    # ------------------------------------------------------------------
+    def update_cycle_state(self, current_time: datetime) -> CycleStateSnapshot:
+        """Update and return the current cycle state for the engine."""
+        self._cycle_state = get_current_cycle_state(current_time)
+        self._last_cycle_eval = current_time
+        return self._cycle_state
+
+    def get_cycle_state(self) -> Optional[CycleStateSnapshot]:
+        """Return the last known cycle state snapshot."""
+        return self._cycle_state
+
+    def record_completed_cycle(
+        self,
+        cycle_type: str,
+        cycle_index: int,
+        start_time: datetime,
+        end_time: datetime,
+        high: float,
+        low: float,
+        close: float,
+        delivery_direction: Optional[str] = None,
+    ) -> None:
+        """Record a completed 90m or 30m cycle for delivery law forecasting."""
+        from .cycle_delivery import _cycle_tracker
+        _cycle_tracker.record_cycle(
+            cycle_type=cycle_type,
+            cycle_index=cycle_index,
+            start_time=start_time,
+            end_time=end_time,
+            high=high,
+            low=low,
+            close=close,
+            delivery_direction=delivery_direction,
+        )
+        # Refresh cycle state if we have a current time reference
+        if self._last_cycle_eval is not None:
+            self.update_cycle_state(self._last_cycle_eval)
+
+    def get_liquidity_urgency(self, level_name: str) -> CycleUrgency:
+        """Return the urgency tier for a liquidity level (used by SMT evaluation)."""
+        return urgency_of_level(level_name)
+
+    def is_30m_urgency_valid(
+        self,
+        imbalance_swept_higher_urgency: bool,
+        imbalance_at_90m_equilibrium: bool,
+    ) -> bool:
+        """Check if tertiary 30m urgency conditions are met."""
+        return is_tertiary_30m_valid(
+            imbalance_swept_higher_urgency,
+            imbalance_at_90m_equilibrium,
+        )
+
+    def validate_manipulation_sequence(
+        self,
+        smt_confirmed: bool,
+        smr_confirmed: bool,
+        cisd_confirmed: bool,
+        fvg_formed: bool,
+    ) -> Dict[str, Any]:
+        """
+        Validate the strict manipulation confirmation sequence:
+        Step 1: SMT -> Step 2: SMR -> Step 3: CISD -> Step 4: FVG/iFVG Entry.
+        Returns a dict with step-by-step status and overall validity.
+        """
+        steps = {
+            "step_1_smt": smt_confirmed,
+            "step_2_smr": smr_confirmed and smt_confirmed,  # SMR requires SMT
+            "step_3_cisd": cisd_confirmed and smr_confirmed and smt_confirmed,  # CISD requires SMR
+            "step_4_fvg_entry": fvg_formed and cisd_confirmed and smr_confirmed and smt_confirmed,  # Entry requires all prior
+        }
+        all_valid = all(steps.values())
+        return {
+            "sequence_valid": all_valid,
+            "steps": steps,
+            "current_step": self._first_invalid_step(steps),
+        }
+
+    @staticmethod
+    def _first_invalid_step(steps: Dict[str, bool]) -> Optional[str]:
+        for step, valid in steps.items():
+            if not valid:
+                return step
+        return None
+
+    # ------------------------------------------------------------------
     # State-machine transitions
     # ------------------------------------------------------------------
     async def _evaluate_liquidity_sweep(self, setup: Setup, signal: PatternSignal) -> None:
@@ -277,6 +375,57 @@ class CentralEngine:
             return
         setup.invalidate(reason)
         asyncio.create_task(self._emit(EngineEvent("setup_invalidated", setup_id, {"reason": reason})))
+
+    async def evaluate_dol_and_partials(
+        self,
+        latest_candles: Dict[str, Candle],
+        dol_by_instrument: Dict[str, Optional[float]],
+    ) -> List[Dict[str, Any]]:
+        """Monitor confirmed setups toward DOL across NQ, ES, YM.
+
+        The moment ANY one market reaches DOL ahead of the others, trigger an
+        immediate Take Partial Profit Alert (alert.partial).
+        """
+        from .detection import check_dol_partial_hit
+
+        triggered: List[Dict[str, Any]] = []
+        async with self._lock:
+            for setup in self.setups.values():
+                if setup.state not in {SetupState.ENTRY_READY, SetupState.ALERT_SENT}:
+                    continue
+                if setup.partial_alert_sent:
+                    continue
+                direction = (
+                    setup.bias.payload.get("direction", "long")
+                    if setup.bias is not None
+                    else "long"
+                )
+                res = check_dol_partial_hit(
+                    direction=direction,
+                    dol_by_instrument=dol_by_instrument,
+                    latest_candles=latest_candles,
+                )
+                if res.get("take_partial"):
+                    setup.partial_alert_sent = True
+                    payload = {
+                        "setup_id": setup.setup_id,
+                        "instrument": setup.instrument.value,
+                        "direction": direction,
+                        "dol_label": setup.dol_label or "DOL",
+                        "dol_by_instrument": dol_by_instrument,
+                        "hit_first": res["hit_first"],
+                        "still_pending": res["still_pending"],
+                        "reason": res["reason"],
+                        "chart_url": CONFIG.tradingview_chart_url,
+                        "triggered_at": datetime.utcnow().isoformat(),
+                    }
+                    triggered.append(payload)
+                    await self.bus.publish(
+                        "alert.partial",
+                        source_agent="central_engine",
+                        payload=payload,
+                    )
+        return triggered
 
     # ------------------------------------------------------------------
     # Helpers

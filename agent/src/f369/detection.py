@@ -1,18 +1,22 @@
-"""Deterministic price-action detection engine.
+"""Deterministic price-action detection engine for CashMoney (F369).
 
 All detection is mathematical: actual OHLCV prices, timestamps, swing points,
-and NQ/ES correlation. The AI explains these results; it never guesses whether
-a pattern exists.
+and synchronized NQ (NAS100) / ES (US500) / YM (US30) correlation.
+LLMs explain these results; they never guess whether a pattern exists.
 
-Undefined strategy rules are read from CONFIG.cisd, CONFIG.smt, CONFIG.smr,
-and CONFIG.fvg and must be confirmed before production use.
+Universal Rule — Candle Bodies Only:
+  - Candle bodies tell the story; wicks are noise.
+  - Every structural break, CISD confirmation, and imbalance (BISI/SIBI)
+    validation MUST be evaluated using candle open/close bodies, never wicks.
+  - Sweeps of key highs/lows for SMT may occur via wick or body, but
+    confirmation breaks require body closes.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .config import CONFIG
 from .models import (
@@ -25,6 +29,17 @@ from .models import (
 )
 
 
+VALID_STRATEGY_POINTS = frozenset({
+    "PWH", "PWL",
+    "PDH", "PDL",
+    "ASIA_HIGH", "ASIA_LOW",
+    "LONDON_HIGH", "LONDON_LOW",
+    "NY_AM_HIGH", "NY_AM_LOW",
+    "NY_PM_HIGH", "NY_PM_LOW",
+    "90M_HIGH", "90M_LOW",
+})
+
+
 def _require(candles: List[Candle], min_count: int, label: str) -> Optional[str]:
     if len(candles) < min_count:
         return f"INSUFFICIENT_DATA: {label} requires {min_count} candles, have {len(candles)}"
@@ -33,6 +48,14 @@ def _require(candles: List[Candle], min_count: int, label: str) -> Optional[str]
 
 def _sorted(candles: List[Candle]) -> List[Candle]:
     return sorted(candles, key=lambda c: c.timestamp)
+
+
+def _body_high(c: Candle) -> float:
+    return max(c.open, c.close)
+
+
+def _body_low(c: Candle) -> float:
+    return min(c.open, c.close)
 
 
 def find_swing_points(
@@ -60,7 +83,6 @@ def find_swing_points(
     return swing_highs, swing_lows
 
 
-
 def liquidity_levels_from_swings(
     swing_highs: List[Candle], swing_lows: List[Candle], buffer_ticks: Optional[float] = None
 ) -> dict:
@@ -84,11 +106,37 @@ class SMTResult:
     criteria: str
     nq_candle: Optional[Candle] = None
     es_candle: Optional[Candle] = None
+    ym_candle: Optional[Candle] = None
+    ym_level: Optional[float] = None
+    direction: Optional[str] = None  # "bullish" or "bearish"
+    strategy_point: Optional[str] = None
 
 
 def detect_smt(
-    nq_candles: List[Candle], es_candles: List[Candle]
+    nq_candles: List[Candle],
+    es_candles: List[Candle],
+    ym_candles: Optional[List[Candle]] = None,
+    strategy_point: Optional[str] = None,
+    key_levels: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> SMTResult:
+    """Detect Bearish or Bullish SMT across NQ (NAS100), ES (US500), and optionally YM (US30).
+
+    - Bearish SMT: NQ (or one index) sweeps a valid key high, while ES or YM fails.
+    - Bullish SMT: NQ (or one index) sweeps a valid key low, while ES or YM fails.
+    - If ``strategy_point`` is supplied, it must be in VALID_STRATEGY_POINTS; otherwise SMT is ignored.
+    """
+    if strategy_point is not None and strategy_point.upper() not in VALID_STRATEGY_POINTS:
+        return SMTResult(
+            confirmed=False,
+            status=ConfirmationStatus.REJECTED,
+            instrument_took_liquidity=None,
+            instrument_failed=None,
+            nq_level=None,
+            es_level=None,
+            criteria=f"SMT ignored: '{strategy_point}' is not a valid Strategy Point",
+            strategy_point=strategy_point,
+        )
+
     err = _require(nq_candles, 2, "SMT NQ") or _require(es_candles, 2, "SMT ES")
     if err:
         return SMTResult(
@@ -99,10 +147,12 @@ def detect_smt(
             nq_level=None,
             es_level=None,
             criteria=err,
+            strategy_point=strategy_point,
         )
 
     nq = _sorted(nq_candles)[-1]
     es = _sorted(es_candles)[-1]
+    ym = _sorted(ym_candles)[-1] if ym_candles and len(ym_candles) >= 2 else None
 
     if abs((nq.timestamp - es.timestamp).total_seconds()) > 60:
         return SMTResult(
@@ -115,63 +165,200 @@ def detect_smt(
             criteria="NQ and ES candles are not timestamp-synchronized",
             nq_candle=nq,
             es_candle=es,
+            ym_candle=ym,
+            strategy_point=strategy_point,
         )
 
-    nq_highs, nq_lows = find_swing_points(nq_candles)
-    es_highs, es_lows = find_swing_points(es_candles)
+    if ym is not None and abs((nq.timestamp - ym.timestamp).total_seconds()) > 60:
+        ym = None  # Ignore desynchronized YM bar rather than failing NQ/ES
 
-    nq_levels = liquidity_levels_from_swings(nq_highs, nq_lows)
-    es_levels = liquidity_levels_from_swings(es_highs, es_lows)
+    # Resolve reference buy-side (high) and sell-side (low) levels
+    nq_high_ref: Optional[float] = None
+    es_high_ref: Optional[float] = None
+    ym_high_ref: Optional[float] = None
+    nq_low_ref: Optional[float] = None
+    es_low_ref: Optional[float] = None
+    ym_low_ref: Optional[float] = None
 
-    nq_liq = nq_levels["buy_side_liquidity"]
-    es_liq = es_levels["buy_side_liquidity"]
+    if key_levels:
+        nq_high_ref = key_levels.get("NQ", {}).get("high")
+        es_high_ref = key_levels.get("ES", {}).get("high")
+        ym_high_ref = key_levels.get("YM", {}).get("high")
+        nq_low_ref = key_levels.get("NQ", {}).get("low")
+        es_low_ref = key_levels.get("ES", {}).get("low")
+        ym_low_ref = key_levels.get("YM", {}).get("low")
 
-    took: Optional[Instrument] = None
-    failed: Optional[Instrument] = None
-    nq_level: Optional[float] = None
-    es_level: Optional[float] = None
-    criteria = ""
+    if nq_high_ref is None or es_high_ref is None or nq_low_ref is None or es_low_ref is None:
+        nq_highs, nq_lows = find_swing_points(nq_candles)
+        es_highs, es_lows = find_swing_points(es_candles)
+        nq_lvls = liquidity_levels_from_swings(nq_highs, nq_lows)
+        es_lvls = liquidity_levels_from_swings(es_highs, es_lows)
+        if nq_high_ref is None and nq_lvls["buy_side_liquidity"]:
+            nq_high_ref = nq_lvls["buy_side_liquidity"][-1]
+        if es_high_ref is None and es_lvls["buy_side_liquidity"]:
+            es_high_ref = es_lvls["buy_side_liquidity"][-1]
+        if nq_low_ref is None and nq_lvls["sell_side_liquidity"]:
+            nq_low_ref = nq_lvls["sell_side_liquidity"][-1]
+        if es_low_ref is None and es_lvls["sell_side_liquidity"]:
+            es_low_ref = es_lvls["sell_side_liquidity"][-1]
+        if ym is not None and ym_candles is not None and (ym_high_ref is None or ym_low_ref is None):
+            ym_highs, ym_lows = find_swing_points(ym_candles)
+            ym_lvls = liquidity_levels_from_swings(ym_highs, ym_lows)
+            if ym_high_ref is None and ym_lvls["buy_side_liquidity"]:
+                ym_high_ref = ym_lvls["buy_side_liquidity"][-1]
+            if ym_low_ref is None and ym_lvls["sell_side_liquidity"]:
+                ym_low_ref = ym_lvls["sell_side_liquidity"][-1]
 
-    if nq_liq and es_liq:
-        nq_ref = nq_liq[-1]
-        es_ref = es_liq[-1]
-        nq_level, es_level = nq_ref, es_ref
-        nq_took = nq.high > nq_ref
-        es_took = es.high > es_ref
-        if nq_took and not es_took:
-            took, failed = Instrument.NQ, Instrument.ES
-            criteria = (
-                f"NQ pierced its liquidity {nq_ref:.2f} (took); ES did not pierce "
-                f"{es_ref:.2f} (failed)"
+    # 1) Check Bearish SMT (key high swept by one index, while ES or YM fails)
+    if nq_high_ref is not None and es_high_ref is not None:
+        nq_took_h = nq.high > nq_high_ref
+        es_took_h = es.high > es_high_ref
+        ym_took_h = (ym.high > ym_high_ref) if (ym is not None and ym_high_ref is not None) else None
+
+        sweeps_h = {"NQ": nq_took_h, "ES": es_took_h}
+        if ym_took_h is not None:
+            sweeps_h["YM"] = ym_took_h
+
+        takers_h = [k for k, v in sweeps_h.items() if v]
+        failers_h = [k for k, v in sweeps_h.items() if not v]
+        if takers_h and failers_h:
+            took_inst = Instrument(takers_h[0])
+            fail_inst = Instrument(failers_h[0])
+            sp_tag = f" at {strategy_point}" if strategy_point else ""
+            if took_inst == Instrument.NQ and fail_inst == Instrument.ES:
+                criteria = (
+                    f"NQ pierced its liquidity {nq_high_ref:.2f} (took); "
+                    f"ES did not pierce {es_high_ref:.2f} (failed){sp_tag}"
+                )
+            else:
+                criteria = (
+                    f"Bearish SMT{sp_tag}: {', '.join(takers_h)} swept high while "
+                    f"{', '.join(failers_h)} failed to take its high"
+                )
+            return SMTResult(
+                confirmed=True,
+                status=ConfirmationStatus.CONFIRMED,
+                instrument_took_liquidity=took_inst,
+                instrument_failed=fail_inst,
+                nq_level=nq_high_ref,
+                es_level=es_high_ref,
+                ym_level=ym_high_ref,
+                criteria=criteria,
+                nq_candle=nq,
+                es_candle=es,
+                ym_candle=ym,
+                direction="bearish",
+                strategy_point=strategy_point,
             )
-        elif es_took and not nq_took:
-            took, failed = Instrument.ES, Instrument.NQ
+
+    # 2) Check Bullish SMT (key low swept by one index, while ES or YM fails)
+    if nq_low_ref is not None and es_low_ref is not None:
+        nq_took_l = nq.low < nq_low_ref
+        es_took_l = es.low < es_low_ref
+        ym_took_l = (ym.low < ym_low_ref) if (ym is not None and ym_low_ref is not None) else None
+
+        sweeps_l = {"NQ": nq_took_l, "ES": es_took_l}
+        if ym_took_l is not None:
+            sweeps_l["YM"] = ym_took_l
+
+        takers_l = [k for k, v in sweeps_l.items() if v]
+        failers_l = [k for k, v in sweeps_l.items() if not v]
+        if takers_l and failers_l:
+            took_inst = Instrument(takers_l[0])
+            fail_inst = Instrument(failers_l[0])
+            sp_tag = f" at {strategy_point}" if strategy_point else ""
             criteria = (
-                f"ES pierced its liquidity {es_ref:.2f} (took); NQ did not pierce "
-                f"{nq_ref:.2f} (failed)"
+                f"Bullish SMT{sp_tag}: {', '.join(takers_l)} swept low while "
+                f"{', '.join(failers_l)} failed to take its low"
             )
-        elif nq_took and es_took:
-            criteria = (
-                f"Both took liquidity (NQ>{nq_ref:.2f}, ES>{es_ref:.2f}) — no SMT divergence"
-            )
-        else:
-            criteria = (
-                f"Neither took liquidity (NQ<={nq_ref:.2f}, ES<={es_ref:.2f}) — no SMT"
+            return SMTResult(
+                confirmed=True,
+                status=ConfirmationStatus.CONFIRMED,
+                instrument_took_liquidity=took_inst,
+                instrument_failed=fail_inst,
+                nq_level=nq_low_ref,
+                es_level=es_low_ref,
+                ym_level=ym_low_ref,
+                criteria=criteria,
+                nq_candle=nq,
+                es_candle=es,
+                ym_candle=ym,
+                direction="bullish",
+                strategy_point=strategy_point,
             )
 
-    confirmed = took is not None and failed is not None
+    criteria = "All monitored markets aligned on liquidity — no SMT divergence"
     return SMTResult(
-        confirmed=confirmed,
-        status=ConfirmationStatus.CONFIRMED if confirmed else ConfirmationStatus.REJECTED,
-        instrument_took_liquidity=took,
-        instrument_failed=failed,
-        nq_level=nq_level,
-        es_level=es_level,
+        confirmed=False,
+        status=ConfirmationStatus.REJECTED,
+        instrument_took_liquidity=None,
+        instrument_failed=None,
+        nq_level=nq_high_ref,
+        es_level=es_high_ref,
+        ym_level=ym_high_ref,
         criteria=criteria,
         nq_candle=nq,
         es_candle=es,
+        ym_candle=ym,
+        strategy_point=strategy_point,
     )
 
+
+def detect_no_smt_continuation(
+    daily_bias: str,
+    nq_candle: Candle,
+    es_candle: Candle,
+    ym_candle: Optional[Candle],
+    pdh_by_inst: Dict[str, float],
+    pdl_by_inst: Dict[str, float],
+) -> Dict[str, object]:
+    """1H No-SMT Continuation Rule:
+    If Daily orderflow is bearish and PDH is swept by ALL three markets (NAS100,
+    US500, US30) with NO SMT, no reversal is signaled — intraday bias shifts
+    short-term bullish until price sweeps a key liquidity pool or reaches a key
+    imbalance. (Vice versa for bullish Daily orderflow when PDL is swept by all
+    three markets without SMT.)
+    """
+    bias = (daily_bias or "neutral").lower()
+    nq_pdh = pdh_by_inst.get("NQ")
+    es_pdh = pdh_by_inst.get("ES")
+    ym_pdh = pdh_by_inst.get("YM")
+
+    nq_pdl = pdl_by_inst.get("NQ")
+    es_pdl = pdl_by_inst.get("ES")
+    ym_pdl = pdl_by_inst.get("YM")
+
+    if bias == "bearish" and nq_pdh is not None and es_pdh is not None:
+        all_swept_pdh = (
+            nq_candle.high > nq_pdh
+            and es_candle.high > es_pdh
+            and (ym_candle is None or ym_pdh is None or ym_candle.high > ym_pdh)
+        )
+        if all_swept_pdh:
+            return {
+                "continuation_shift": True,
+                "intraday_bias": "short_term_bullish",
+                "reason": "Daily bearish, but PDH swept by all 3 markets (no SMT) -> short-term bullish continuation until key liquidity/imbalance",
+            }
+
+    if bias == "bullish" and nq_pdl is not None and es_pdl is not None:
+        all_swept_pdl = (
+            nq_candle.low < nq_pdl
+            and es_candle.low < es_pdl
+            and (ym_candle is None or ym_pdl is None or ym_candle.low < ym_pdl)
+        )
+        if all_swept_pdl:
+            return {
+                "continuation_shift": True,
+                "intraday_bias": "short_term_bearish",
+                "reason": "Daily bullish, but PDL swept by all 3 markets (no SMT) -> short-term bearish continuation until key liquidity/imbalance",
+            }
+
+    return {
+        "continuation_shift": False,
+        "intraday_bias": bias,
+        "reason": "Aligned with Daily orderflow",
+    }
 
 
 @dataclass
@@ -191,6 +378,11 @@ class SMRResult:
 def detect_smr(
     nq_candles: List[Candle], es_candles: List[Candle]
 ) -> SMRResult:
+    """Detect 1m SMR (Smart Money Reversal).
+
+    Supports both CashMoney 1m body-close SMR leaving BISI/SIBI and swing-divergence
+    checks for backwards compatibility.
+    """
     err = _require(nq_candles, 2, "SMR NQ") or _require(es_candles, 2, "SMR ES")
     if err:
         return SMRResult(
@@ -233,7 +425,24 @@ def detect_smr(
     criteria = ""
     confirmed = False
 
-    if (
+    # CashMoney 1m SMR body-close + BISI/SIBI check on recent candles
+    fvg = detect_fvg(nq)
+    latest = nq[-1]
+    if fvg.confirmed and fvg.fvg_type == "bullish" and nq_sh is not None and latest.close > nq_sh:
+        confirmed = True
+        divergence = "bullish"
+        criteria = (
+            f"Bullish 1m SMR: candle body close {latest.close:.2f} > swing high {nq_sh:.2f} "
+            f"leaving BISI [{fvg.bottom:.2f}, {fvg.top:.2f}]"
+        )
+    elif fvg.confirmed and fvg.fvg_type == "bearish" and nq_sl is not None and latest.close < nq_sl:
+        confirmed = True
+        divergence = "bearish"
+        criteria = (
+            f"Bearish 1m SMR: candle body close {latest.close:.2f} < swing low {nq_sl:.2f} "
+            f"leaving SIBI [{fvg.bottom:.2f}, {fvg.top:.2f}]"
+        )
+    elif (
         nq_sh is not None
         and es_sh is not None
         and nq_sl is not None
@@ -279,7 +488,6 @@ def detect_smr(
     )
 
 
-
 @dataclass
 class CISDResult:
     confirmed: bool
@@ -296,9 +504,16 @@ def detect_cisd(
     opposing_candle: Candle,
     break_candle: Candle,
 ) -> CISDResult:
+    """Detect 1m CISD (Change in State of Delivery).
+
+    Strict Body-Close Rule:
+      - Bullish CISD: Full 1m candle body close ABOVE the high/delivery swing that formed the swept low.
+      - Bearish CISD: Full 1m candle body close BELOW the low/delivery swing that formed the swept high.
+      - Wicks are noise and NEVER confirm CISD.
+    """
     require_body = CONFIG.cisd.structure_break_require_body_close
 
-    if opposing_candle.is_bullish:
+    if break_candle.is_bullish:
         break_level = opposing_candle.high
     else:
         break_level = opposing_candle.low
@@ -342,7 +557,7 @@ def detect_cisd(
 class FVGResult:
     confirmed: bool
     status: ConfirmationStatus
-    fvg_type: Optional[str]
+    fvg_type: Optional[str]  # "bullish" (BISI) or "bearish" (SIBI)
     top: Optional[float]
     bottom: Optional[float]
     mitigation_status: str
@@ -353,6 +568,7 @@ class FVGResult:
 
 
 def detect_fvg(candles: List[Candle]) -> FVGResult:
+    """Detect three-candle FVG (BISI for bullish, SIBI for bearish)."""
     err = _require(candles, 3, "FVG")
     if err:
         return FVGResult(
@@ -376,12 +592,12 @@ def detect_fvg(candles: List[Candle]) -> FVGResult:
         fvg_type = "bullish"
         bottom = c1.high
         top = c3.low
-        criteria = f"Bullish FVG: c3.low {c3.low:.2f} > c1.high {c1.high:.2f}; gap [{bottom:.2f}, {top:.2f}]"
+        criteria = f"Bullish FVG (BISI): c3.low {c3.low:.2f} > c1.high {c1.high:.2f}; gap [{bottom:.2f}, {top:.2f}]"
     elif c3.high < c1.low:
         fvg_type = "bearish"
         top = c1.low
         bottom = c3.high
-        criteria = f"Bearish FVG: c3.high {c3.high:.2f} < c1.low {c1.low:.2f}; gap [{bottom:.2f}, {top:.2f}]"
+        criteria = f"Bearish FVG (SIBI): c3.high {c3.high:.2f} < c1.low {c1.low:.2f}; gap [{bottom:.2f}, {top:.2f}]"
     else:
         criteria = "No three-candle imbalance — no FVG"
 
@@ -410,3 +626,47 @@ def detect_ifvg(
         result.criteria = f"iFVG (inversion of prior {prior_fvg.fvg_type} FVG): " + result.criteria
     return result
 
+
+def check_dol_partial_hit(
+    direction: str,
+    dol_by_instrument: Dict[str, Optional[float]],
+    latest_candles: Dict[str, Optional[Candle]],
+) -> Dict[str, object]:
+    """Partial Alert Rule:
+    While monitoring a confirmed setup toward DOL across NAS100 (NQ), US500 (ES),
+    and US30 (YM), the moment ANY one market takes/reaches the DOL ahead of the
+    others, trigger an immediate Take Partial Profit Alert.
+    """
+    dir_l = (direction or "").lower()
+    hit_instruments: List[str] = []
+    pending_instruments: List[str] = []
+
+    for inst in ("NQ", "ES", "YM"):
+        c = latest_candles.get(inst)
+        dol = dol_by_instrument.get(inst)
+        if c is None or dol is None:
+            continue
+        if dir_l in ("long", "bullish"):
+            reached = c.high >= dol
+        elif dir_l in ("short", "bearish"):
+            reached = c.low <= dol
+        else:
+            reached = False
+        if reached:
+            hit_instruments.append(inst)
+        else:
+            pending_instruments.append(inst)
+
+    if hit_instruments and pending_instruments:
+        return {
+            "take_partial": True,
+            "hit_first": hit_instruments,
+            "still_pending": pending_instruments,
+            "reason": f"{', '.join(hit_instruments)} reached DOL ahead of {', '.join(pending_instruments)} — Take Partial Profit!",
+        }
+    return {
+        "take_partial": False,
+        "hit_first": hit_instruments,
+        "still_pending": pending_instruments,
+        "reason": "DOL not yet reached asymmetrically",
+    }

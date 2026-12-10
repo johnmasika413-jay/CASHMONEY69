@@ -12,6 +12,8 @@ FRONTEND_HOST="${VIBE_FRONTEND_HOST:-127.0.0.1}"
 FRONTEND_PORT="${VIBE_FRONTEND_PORT:-5899}"
 if [[ -n "${PYTHON:-}" ]]; then
   PYTHON_BIN="$PYTHON"
+elif [[ -x "$ROOT/venv/bin/python" ]]; then
+  PYTHON_BIN="$ROOT/venv/bin/python"
 elif [[ -x "$ROOT/.venv/bin/python" ]]; then
   PYTHON_BIN="$ROOT/.venv/bin/python"
 elif [[ -x "$ROOT/agent/.venv/bin/python" ]]; then
@@ -93,20 +95,40 @@ stop_service() {
   local service="$1"
   local file
   file="$(pid_file "$service")"
-  if ! [[ -f "$file" ]]; then
-    printf "%s not started by scripts/dev\n" "$service"
+  if [[ -f "$file" ]]; then
+    local pid
+    pid="$(cat "$file")"
+    if kill -0 "$pid" 2>/dev/null; then
+      printf "stopping %s (pid %s)...\n" "$service" "$pid"
+      kill -TERM "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+      sleep 0.5
+      kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$file"
     return
   fi
 
-  local pid
-  pid="$(cat "$file")"
-  if kill -0 "$pid" 2>/dev/null; then
-    printf "stopping %s (pid %s)...\n" "$service" "$pid"
-    kill -TERM "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
-    sleep 0.5
-    kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  local port=""
+  case "$service" in
+    backend) port="$BACKEND_PORT" ;;
+    frontend) port="$FRONTEND_PORT" ;;
+  esac
+  if [[ -n "$port" ]] && command -v lsof >/dev/null 2>&1; then
+    local pids
+    pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+    if [[ -n "$pids" ]]; then
+      printf "stopping %s on port %s (pid %s)...\n" "$service" "$port" "$(echo "$pids" | tr '\n' ' ')"
+      echo "$pids" | xargs kill -TERM 2>/dev/null || true
+      sleep 0.5
+      pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+      if [[ -n "$pids" ]]; then
+        echo "$pids" | xargs kill -KILL 2>/dev/null || true
+      fi
+      return
+    fi
   fi
-  rm -f "$file"
+
+  printf "%s not started by scripts/dev\n" "$service"
 }
 
 url_ok() {
@@ -159,7 +181,7 @@ start_backend() {
     printf "backend already reachable at %s (external)\n" "$(service_url backend)"
     return
   fi
-  start_service backend env PYTHONPATH="$ROOT/agent" "$PYTHON_BIN" -c 'import cli, sys; raise SystemExit(cli.main(sys.argv[1:]))' serve \
+  start_service backend env PYTHONPATH="$ROOT/agent:$ROOT/agent/src" "$PYTHON_BIN" -c 'import cli, sys; raise SystemExit(cli.main(sys.argv[1:]))' serve \
     --host "$BACKEND_HOST" \
     --port "$BACKEND_PORT"
 }

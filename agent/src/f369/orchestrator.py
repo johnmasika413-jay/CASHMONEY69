@@ -28,6 +28,7 @@ class F369Orchestrator:
         self._agents: List[BaseAgent] = []
         self._running = False
         self._task: Optional[asyncio.Task] = None
+        self.alerts_agent: Optional[AlertsAgent] = None
 
     def register_agent(self, agent: BaseAgent) -> None:
         self._agents.append(agent)
@@ -38,7 +39,9 @@ class F369Orchestrator:
         self.register_agent(BacktestAgent(engine.bus))
         self.register_agent(DataAnalysisAgent(engine.bus))
         self.register_agent(MindsetAgent(engine.bus))
-        self.register_agent(AlertsAgent(engine.bus))
+        alerts = AlertsAgent(engine.bus)
+        self.register_agent(alerts)
+        self.alerts_agent = alerts
 
         # Wire Mindset risk provider and Alerts handler into the engine.
         engine.set_risk_provider(lambda: engine.get_shared_context().risk_limits)

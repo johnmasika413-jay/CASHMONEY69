@@ -6,7 +6,7 @@ records, and publishes PerformanceSnapshot to the Central Engine.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ..bus import MessageBus
 from ..engine import engine

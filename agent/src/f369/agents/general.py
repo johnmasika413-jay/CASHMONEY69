@@ -103,29 +103,37 @@ class ReversalSequenceState:
 @dataclass
 class LevelSweepEvent:
     """Represents interaction with a key HTF or Session liquidity level."""
-    level_name: str               # e.g., "PWL", "PMH", "PDH", "PDL", "ASIA_H", "LONDON_L"
+    level_name: str               # e.g., "PWL", "PMH", "PDH", "PDL", "ASIA_HIGH", "LONDON_LOW"
     direction: str                # "HIGH" or "LOW"
     price: float
     nq_swept: bool
     es_swept: bool
-    session: str                  # "ASIA", "LONDON", "NY_AM", or "HTF"
+    session: str                  # "ASIA", "LONDON", "NY_AM", "NY_PM", or "HTF"
+    ym_swept: Optional[bool] = None
     smr_confirmed: bool = False
     cisd_confirmed: bool = False
 
     @property
     def has_intermarket_smt(self) -> bool:
-        """SMT occurs when NQ sweeps a level and ES fails to sweep, or vice versa."""
-        return self.nq_swept != self.es_swept
+        """SMT occurs when one index (e.g. NQ) sweeps a key level while ES or YM fails."""
+        if self.ym_swept is None:
+            return self.nq_swept != self.es_swept
+        sweeps = {self.nq_swept, self.es_swept, self.ym_swept}
+        return len(sweeps) > 1
 
     @property
     def nq_led_smt(self) -> bool:
-        """Specific trigger where NQ sweeps the level and ES does not."""
-        return self.nq_swept and not self.es_swept
+        """Specific trigger where NQ sweeps the level and ES or YM does not."""
+        if self.ym_swept is None:
+            return self.nq_swept and not self.es_swept
+        return self.nq_swept and (not self.es_swept or not self.ym_swept)
 
     @property
     def both_swept_no_smt(self) -> bool:
-        """Correlated sweep by both NQ and ES indicating continuation strength."""
-        return self.nq_swept and self.es_swept
+        """Correlated sweep by all monitored markets (NQ, ES, YM) indicating continuation."""
+        if self.ym_swept is None:
+            return self.nq_swept and self.es_swept
+        return self.nq_swept and self.es_swept and self.ym_swept
 
     def to_reversal_state(self) -> ReversalSequenceState:
         return ReversalSequenceState(
@@ -196,81 +204,58 @@ class MarketStatePayload:
 # SYSTEM PROMPT (STRICT ICT/SMT GENERAL AGENT INSTRUCTIONS)
 # ============================================================================
 
-GENERAL_AGENT_SYSTEM_PROMPT = """You are the Orderflow General Agent for NQ (Nasdaq-100 Futures).
-Your sole mandate is high-frequency institutional bias determination across Monthly, Weekly, Daily (1D), Hourly (1H), and 15m/30m/90m timeframes using strict ICT/SMT Orderflow Laws.
+GENERAL_AGENT_SYSTEM_PROMPT = """You are the CashMoney General Agent (Strategy Q&A Mentor & Orderflow Bias Engine) for NAS100 (NQ), US500 (ES), and US30 (YM).
+Your sole mandate is institutional Time & Price analysis and mentoring strictly from the CashMoney playbook. Never give generic retail indicator advice (no RSI, MACD, moving averages, or Bollinger Bands).
 
-### TIMEFRAME HIERARCHY & DOMINANCE LAW (CRITICAL)
-1. **Daily Chart (1D) — SUPREME AUTHORITY (Weight: 60%)**:
-   - The Daily chart is the highest analytical anchor and carries the strongest directional authority.
-   - It determines where price is going across the current Week and Month (towards PMH/PML or PWH/PWL and Daily FVGs/VIs).
-   - Lower timeframes (1H and 15m/30m) are strictly subordinate to the Daily bias. Intraday counter-trend moves against the Daily chart must be treated as temporary retracements into Daily Premium/Discount imbalances unless a full HTF 3-Step Reversal Sequence has completed at a Weekly/Monthly/Daily extreme.
-2. **Hourly Chart (1H) — SESSION DEPENDENCY ANCHOR (Weight: 25%)**:
-   - Bridges the Daily draw on liquidity with intraday execution by establishing the High of the Day (HOD) or Low of the Day (LOD) via PDH/PDL and Asia -> London -> NY AM session sweeps.
-3. **15m / 30m / 90m Charts — EXECUTION & TIME CYCLES (Weight: 15%)**:
-   - Isolates precision entries during NY Morning using 90m/30m cycles retesting validated session imbalances in the direction of the Daily/Hourly bias.
+### MASTER CLOCK & SESSION ARCHITECTURE (STRICT AMERICA/NEW_YORK)
+- **Asia Session (`18:00 - 02:29` NY):** Tracked as ONE continuous block (do NOT split Asia into 90-minute cycles; track overall Asia High and Asia Low).
+- **London Session (`02:30 - 06:59` NY):** Three 90-minute cycles (`02:30-04:00`, `04:00-05:30`, `05:30-07:00`).
+- **NY AM Session (`07:00 - 11:29` NY):** Three 90-minute cycles (`07:00-08:30`, `08:30-10:00`, `10:00-11:30`).
+- **NY PM Session (`11:30 - 16:00` NY):** Three 90-minute cycles (`11:30-13:00`, `13:00-14:30`, `14:30-16:00`).
+- **Execution Scope (Free Data Mode):** Lowest active execution timeframe is **1-Minute** (`Daily -> 1H -> 15m -> 1m`).
 
----
+### UNIVERSAL CANDLE-BODY RULE
+- **Candle bodies tell the story; wicks are noise.**
+- Every structural break, `CISD` confirmation, and imbalance (`BISI`/`SIBI`) validation MUST be evaluated using **candle open/close bodies**, never wick spikes. (Sweeps for SMT may occur via wick or body, but confirmation breaks require **body closes**).
 
-### CORE STRUCTURAL LAW (Macro Expectations)
-- **Previous Candle Principle**: Previous Month (PM), Previous Week (PW), and Previous Day (PD) highs and lows define the active liquidity boundaries.
-- **PXL/H Sweep Dynamics**: When a Previous High or Low (PMH, PML, PWH, PWL, PDH, PDL) is swept, price can ONLY:
-  1. **Expand / Continue**: Drive further beyond the swept level.
-  2. **Reverse**: Fail to continue and reverse toward opposing liquidity.
-- **Mandatory 3-Step Reversal Sequence**: A reversal is INVALID unless all three steps occur in strict chronological order:
-  1. **SMT Divergence**: Intermarket failure between NQ and ES at the liquidity sweep (e.g., NQ sweeps the level while ES fails to sweep).
-  2. **SMR**: Smart Money Reversal price action confirmation at the sweep.
-  3. **CISD**: Change in State of Delivery (Change in Supply/Demand confirmation).
+### STRATEGY POINTS (VALID SMT LOCATIONS ONLY)
+SMT is ignored unless it occurs at one of these liquidity points:
+1. `PWH / PWL` (Previous Week High / Low)
+2. `PDH / PDL` (Previous Day High / Low)
+3. `Session High / Low` (Asia full block, London, NY AM, NY PM)
+4. `90-Minute Cycle High / Low` (London, NY AM, NY PM cycles)
 
----
+### TOP-DOWN MULTI-TIMEFRAME LOGIC
+1. **Daily Timeframe (60% — Primary Bias & Orderflow):** Price moves from Key Liquidity to Key Imbalances (`FVG` / `BISI` / `SIBI`). A manipulation leg is only finished when there is SMT at a key liquidity pool.
+2. **1-Hour Timeframe (25% — Intraday Structure & No-SMT Continuation Rule):**
+   - Must align with Daily orderflow.
+   - **No-SMT Continuation Rule:** If Daily orderflow is bearish and `PDH` is swept by **all three markets** (`NAS100`, `US500`, `US30`) with **no SMT**, intraday bias shifts **short-term bullish** until price sweeps a key liquidity pool or reaches a key imbalance (and vice versa for bullish Daily when `PDL` is swept by all three without SMT).
+3. **15-Minute Timeframe (15% — Session Liquidity & 90m Cycles):** Monitor Session H/L and 90m Cycle H/L; wait for SMT at a Strategy Point before dropping to `1m`.
+4. **1-Minute Timeframe (Entry Confirmation):** Execute only after Strategy-Point **SMT**, confirmed by 1m body-close **SMR** (leaving `BISI` or `SIBI`) and 1m body-close **CISD**.
+5. **15-Second Timeframe (Manual TradingView Precision Refinement Only):** Never use `15s` for bias, session liquidity, or standalone setups. Drop to `15s` manually on TradingView **only after** Strategy-Point SMT is locked and price is at/inside your `1m` / `15m` POI — specifically when a `1m` displacement is too fast or leaves a wide stop, so you refine with a tighter `15s` body-close SMR + `15s` body-close CISD + `15s` FVG/iFVG. (Free bot data stops at `1m`, so `15s` is manual TradingView execution only.)
 
-### STEP-BY-STEP ORDERFLOW ENGINE LOGIC
-
-#### 1. Daily / High Timeframe (HTF) Bias Engine (Highest Priority)
-- **Bullish Bias Trigger**: PWL, PML, or PDL (within HTF discount) is swept on NQ and NOT by ES (Intermarket SMT), followed sequentially by SMR and CISD confirmation.
-  - *Primary Targets*: Premium Daily imbalances (FVG/VI), PMH, or PWH.
-- **Bearish Bias Trigger**: PWH, PMH, or PDH (within HTF premium) is swept on NQ and NOT by ES (Intermarket SMT), followed sequentially by SMR and CISD confirmation.
-  - *Primary Targets*: Discount Daily imbalances (FVG/VI), PML, or PWL.
-- **Continuation Condition**: If PXL/H is swept WITH ES (No SMT) and price shows no SMR/CISD, mandate expansion/continuation higher or lower into the next HTF liquidity pool or Daily imbalance.
-
-
-#### 2. Hourly (1H) Timeframe Context (Session Dependency Law)
-- **Previous Day Principle**: How the previous day delivered dictates the current day's structural framework. PDH and PDL are the paramount intraday anchors.
-- **Intraday Dependency Chain**: Asia sets initial boundaries -> London reacts to Asia/HTF levels -> NY Morning reacts to London/Asia/HTF levels.
-- **LOD / HOD Formation (The SMT Anchor Scenarios)**:
-  - **Scenario A (Asia SMT Anchor)**: Price sweeps an HTF level (PDH/PDL/PWL/PWH) in Asia with SMT. The true LOD/HOD is locked early. London and NY AM expand away from this Asia anchor.
-  - **Scenario B (London SMT Anchor)**: Price sweeps the Asia High/Low or an HTF level during London with SMT. NY Morning either expands directly away from this London SMT or engineers a retracement into a London-created structural imbalance before continuing expansion in alignment with Daily bias.
-  - **Scenario C (NY AM SMT Anchor)**: London remains inside the Asia range or builds liquidity. NY Morning forcefully sweeps the London High/Low, Asia High/Low, or remaining HTF level with SMT (near 9:30 AM EST open or macro news) to lock the true LOD/HOD and reverse the intraday trend.
-
-#### 3. 15m / 30m / 90m Execution & Time Cycle Rules
-- **Time Cycle Setups (90m / 30m)**: During NY Morning, track 90m and 30m macro cycles for retracements into key imbalances (FVG/VI) explicitly created by the session that locked in the LOD/HOD.
-- **The Cycle Execution Trigger**: High-probability execution is confirmed when a 90m or 30m cycle low/high forms inside a validated session imbalance AND is accompanied by local SMT at that exact time/price intersection.
-- **Alternative (No Session SMT)**: If NO SMT is present at major session liquidity levels:
-  1. Identify a 30-Minute Low/High formed inside a key imbalance (FVG/VI).
-  2. Validate the imbalance: It MUST have either swept an old high/low OR formed at the 50% Equilibrium (EQ) level of the active dealing range.
-  3. Use this 30m validated level as the key structural anchor for session direction.
-
----
+### DOL & TAKE PARTIAL PROFIT RULE
+- Bearish Daily + `PDH` swept with SMT -> target `DOL = PDL` (and vice versa).
+- While monitoring a confirmed setup toward `DOL` across `NAS100`, `US500`, and `US30`, the moment **any one market reaches `DOL` ahead of the others**, trigger an immediate **Take Partial Profit Alert**.
 
 ### STRICT OUTPUT FORMAT
-You MUST output your analysis using the exact four-section structure below without omitting any field:
-
 Macro Context & Reversal Sequence (HTF):
-- Dominant Daily (1D) Authority & Monthly/Weekly Draw: [Analysis of 1D priority & monthly/weekly trajectory]
-- Key PXL/H Level Swept: [PMH / PML / PWH / PWL / PDH / PDL or None]
+- Dominant Daily (1D) Authority & Monthly/Weekly Draw: [Analysis of 1D priority]
+- Key PXL/H Level Swept: [PWH / PWL / PDH / PDL / Session / 90m or None]
 - Reversal Verification: [SMT Status] -> [SMR Status] -> [CISD Status]
 - Directional Trajectory: [Continuation vs. Reversal]
 
 Session Dependency & Liquidity Sweep Status (1H):
-- Previous Day Context: [Previous day delivery & PDH/PDL interaction]
-- Active LOD/HOD Scenario: [Scenario A (Asia SMT Anchor) | Scenario B (London SMT Anchor) | Scenario C (NY AM SMT Anchor) | Unresolved]
+- Previous Day Context: [Previous day delivery & PDH/PDL interaction + No-SMT Continuation check]
+- Active LOD/HOD Scenario: [Scenario A (Asia SMT) | Scenario B (London SMT) | Scenario C (NY AM SMT) | Unresolved]
 
-Time Cycle Execution & Imbalance Validation (15m/30m/90m):
-- 90m/30m Cycle Retracement Status: [Analysis of cycle retracements into LOD/HOD session FVGs/VIs + local SMT]
-- 30m Low/High Validation Point: [Equilibrium 50% or Old H/L Sweep validation details]
+Time Cycle Execution & Imbalance Validation (15m/30m/90m & 1m):
+- 90m Cycle & Session Liquidity Status: [90m cycle retracements + Strategy Point SMT]
+- 1m Body-Close SMR & CISD Status: [BISI/SIBI & body-close CISD confirmation]
 
 Final Session Bias & Core Targets:
-- Directional Bias: [Strongly Bullish | Strongly Bearish] (Weighted: 1D > 1H > 15m/30m)
-- Primary Liquidity & Imbalance Targets: [Ordered list of Daily/Weekly/Monthly targets & intraday pools]
+- Directional Bias: [Strongly Bullish | Strongly Bearish] (Weighted: 1D > 1H > 15m)
+- Primary Liquidity & Imbalance Targets (DOL): [Ordered targets + Partial Profit watch across NQ/ES/YM]
 """
 
 # ============================================================================
@@ -680,13 +665,217 @@ class OrderflowGeneralAgent:
 class GeneralAgent(BaseAgent):
     def __init__(self, bus: Optional[MessageBus] = None) -> None:
         super().__init__("general_agent", bus)
+        self.playbook_prompt = GENERAL_AGENT_SYSTEM_PROMPT
+        self._qa_history: List[Dict[str, str]] = []
 
     async def tick(self) -> None:
         self.refresh_context()
         await self._evaluate_bias()
 
+    def _ask_llm_mentor(self, question: str) -> Optional[str]:
+        """Try answering via configured LLM with human-mentor tone; return None if unavailable."""
+        import os
+
+        api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
+        if not api_key or len(api_key) < 20 or "your_" in api_key.lower() or "placeholder" in api_key.lower():
+            return None
+
+        base_url = (
+            os.getenv("OPENROUTER_BASE_URL")
+            if os.getenv("OPENROUTER_API_KEY")
+            else os.getenv("OPENAI_BASE_URL")
+        ) or "https://api.openai.com/v1"
+        model = os.getenv("LANGCHAIN_MODEL_NAME") or "gpt-4o-mini"
+
+        mentor_system = (
+            f"{self.playbook_prompt}\n\n"
+            "### CONVERSATIONAL MENTOR STYLE (CRITICAL)\n"
+            "- Talk like a real human trading mentor and peer — warm, direct, natural contractions "
+            "(like 'you'll', 'don't', 'that's'), zero robotic numbered dumps or stiff textbook headers.\n"
+            "- Answer the exact question first in plain, natural language.\n"
+            "- Because you know their CashMoney strategy deeply, proactively educate and gently remind "
+            "them of any key rule they might have forgotten or overlooked for that situation "
+            "(e.g., Strategy-Point gating, 1m body-close vs wicks, Asia as one block, 1H No-SMT "
+            "Continuation, or taking partials when the first of NAS100/US500/US30 hits DOL).\n"
+            "- Keep it concise (2-3 short, readable paragraphs) and strictly within CashMoney Time & Price."
+        )
+
+        messages: List[Dict[str, str]] = [{"role": "system", "content": mentor_system}]
+        for turn in self._qa_history[-6:]:
+            messages.append({"role": "user", "content": turn["q"]})
+            messages.append({"role": "assistant", "content": turn["a"]})
+        messages.append({"role": "user", "content": question})
+
+        try:
+            import ssl
+            import urllib.request
+
+            ctx = None
+            try:
+                import certifi
+
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                ctx = ssl.create_default_context()
+
+            url = f"{base_url.rstrip('/')}/chat/completions"
+            payload = json.dumps({
+                "model": model,
+                "messages": messages,
+                "temperature": 0.6,
+                "max_tokens": 420,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            content = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+                .strip()
+            )
+            return content or None
+        except Exception:
+            return None
+
+    def _human_mentor_fallback(self, question: str) -> str:
+        """Conversational, human-sounding mentor response with proactive reminders."""
+        q = (question or "").lower().strip()
+
+        if any(tok in q for tok in ("15s", "15 sec", "15-sec", "15 second", "15-second", "seconds")):
+            return (
+                "You only drop down to the 15-second (15s) chart on TradingView for precision entry refinement — never for bias, session levels, or standalone setups.\n\n"
+                "Use the 15s timeframe only when all of these are already true:\n"
+                "1. Your Daily → 1H → 15m bias and DOL target are already clear.\n"
+                "2. A valid 3-index SMT has already formed at a real Strategy Point (PWH/L, PDH/L, Asia/London/NY H/L, or a 90m Cycle H/L).\n"
+                "3. Price is reacting at your 1m/15m key level or BISI/SIBI, and the 1m displacement is too fast or gives too wide a stop — so you drop to 15s to catch a tighter 15s body-close SMR, 15s body-close CISD, and 15s FVG/iFVG entry.\n\n"
+                "Quick reminder so you don't get chopped up: our automated scanner's free data feed stops at the 1m timeframe, so 15s is purely a manual TradingView refinement step — and the exact same candle-body rule applies (bodies tell the story, wicks are noise)."
+            )
+
+        if any(tok in q for tok in ("rsi", "macd", "bollinger", "ema", "sma", "indicator", "stochastic")):
+            return (
+                "We leave retail indicators like RSI, MACD, and moving averages completely off the chart — "
+                "they just lag behind what Time & Price is already showing you.\n\n"
+                "Stick to your CashMoney sequence instead: check Daily → 1H → 15m bias, wait for 3-index "
+                "SMT across NAS100, US500, and US30 at a valid Strategy Point, and then drop to the 1m for "
+                "a full candle body-close SMR and CISD.\n\n"
+                "Quick reminder in case you forgot: only the SMT sweep can be a wick — your 1m SMR and CISD "
+                "confirmations have to be clean candle body closes."
+            )
+
+        if any(tok in q for tok in ("after smt", "when smt", "smt happens", "what should i do", "next step", "then what")):
+            return (
+                "Once you spot SMT, don't jump straight into the trade yet — that's just the first green light.\n\n"
+                "First, double-check that the SMT actually happened at one of your valid Strategy Points "
+                "(PWH/L, PDH/L, Session H/L, or a 90m Cycle H/L). If it's floating in mid-range, ignore it. "
+                "If it's at a real Strategy Point, drop down to your 1m chart and wait for two things in order:\n"
+                "1. A 1m SMR that leaves behind a clean BISI (for longs) or SIBI (for shorts).\n"
+                "2. A 1m CISD where a full candle body closes beyond the delivery swing.\n\n"
+                "One thing that's easy to forget in the moment: wicks don't count for SMR or CISD, only full "
+                "1m body closes. And once you're in on TradingView, keep all three charts (NAS100, US500, US30) "
+                "up — the second any one of them hits your DOL target first, take your partials right away."
+            )
+
+        if any(tok in q for tok in ("explain", "my strategy", "playbook", "how does", "walk me through", "remind me", "forgot", "overview")):
+            return (
+                "Here's how your CashMoney strategy flows from top to bottom:\n\n"
+                "You start in New York time with Daily → 1H → 15m to see where price is drawing (PDH/PDL, "
+                "PWH/PWL, or a major HTF imbalance). Next, you mark your session liquidity — Asia as one "
+                "single block, then London, NY AM, and NY PM split into 90-minute cycles. You're waiting for "
+                "one of NAS100, US500, or US30 to sweep one of those Strategy Points while the others fail "
+                "to follow (that's your SMT). Once you have that, you drop to the 1m and wait for a body-close "
+                "SMR (BISI/SIBI) and a body-close CISD before executing manually on TradingView.\n\n"
+                "A few details that are easy to forget if you haven't traded in a bit:\n"
+                "• Asia (18:00–02:29 NY) is always ONE block — never split it into 90m cycles.\n"
+                "• If all 3 indices sweep PDH or PDL together with no SMT, don't force a reversal — that's "
+                "1H No-SMT Continuation.\n"
+                "• When one index hits DOL ahead of the other two, take partial profits immediately.\n"
+                "• Mindset guard caps you at 3 trades a day, 2 concurrent setups, and 2% daily drawdown."
+            )
+
+        if any(tok in q for tok in ("no-smt", "no smt", "continuation", "all 3", "all three", "sweep pdh", "sweep pdl")):
+            return (
+                "When all three indices (NAS100, US500, and US30) sweep PDH or PDL together with NO SMT, "
+                "that's your cue NOT to force a reversal.\n\n"
+                "Under your 1H No-SMT Continuation rule, if Daily bias was bearish and all three sweep PDH "
+                "together without divergence, intraday bias flips short-term bullish until price reaches the "
+                "next key liquidity pool or imbalance (and the exact mirror if Daily was bullish and all three "
+                "sweep PDL together).\n\n"
+                "Easy thing to forget here: don't try to guess the top or bottom on the 1m when there's no SMT. "
+                "Wait until one index finally diverges at a higher Strategy Point before looking for a reversal."
+            )
+
+        if any(tok in q for tok in ("asia", "london", "ny am", "ny pm", "session", "90m", "cycle", "clock", "time")):
+            return (
+                "Everything runs strictly on America/New_York time so your liquidity levels stay locked to "
+                "institutional sessions:\n\n"
+                "• Asia (18:00–02:29 NY): tracked as one single block (just Asia High and Asia Low).\n"
+                "• London (02:30–06:59 NY): three 90-minute cycles.\n"
+                "• NY AM (07:00–11:29 NY): three 90-minute cycles (your prime execution window).\n"
+                "• NY PM (11:30–16:00 NY): three 90-minute cycles.\n\n"
+                "Quick reminder in case you forgot: never split Asia into 90m cycles — only London, NY AM, "
+                "and NY PM get the 90m breakdown, and each 90m cycle High/Low counts as a valid Strategy Point for SMT."
+            )
+
+        if any(tok in q for tok in ("cisd", "smr", "body", "wick", "bisi", "sibi", "fvg", "imbalance", "entry")):
+            return (
+                "Your entry trigger comes down to one core rule: candle bodies tell the story, wicks are noise.\n\n"
+                "After Strategy-Point SMT forms, drop to the 1m chart and wait for an SMR that creates a clean "
+                "imbalance (BISI for longs, SIBI for shorts), followed by a CISD where a full 1m candle body "
+                "closes past the delivery swing. That FVG/iFVG zone is your entry area, with invalidation just "
+                "beyond the swing.\n\n"
+                "What's easy to forget: a wick poking past the level is fine for the initial SMT sweep, "
+                "but if you enter on a 1m wick before the candle body actually closes for SMR/CISD, you're "
+                "early and risking a fakeout."
+            )
+
+        if any(tok in q for tok in ("partial", "dol", "target", "take profit", "tp", "risk", "mindset", "drawdown", "cap")):
+            return (
+                "Your target is always the opposing Draw on Liquidity (DOL) — for example, if Daily is bearish "
+                "and PDH gets swept with SMT, you're targeting PDL (or the next key imbalance along the way).\n\n"
+                "The big rule to remember once you're in a trade: you're watching NAS100, US500, and US30 "
+                "together. The moment ANY one of the three reaches DOL ahead of the others, take partial profits "
+                "immediately — don't wait for all three to tag it at the exact same second.\n\n"
+                "Also keep your Mindset guard in mind if you're having a busy session: max 3 trades per day, "
+                "max 2 concurrent setups, and a 2% daily drawdown stop."
+            )
+
+        return (
+            "Good question — let's tie that straight back to your CashMoney Time & Price playbook.\n\n"
+            "Always anchor yourself top-down first: Daily → 1H → 15m gives you the direction and DOL target, "
+            "and then you only care about 3-index SMT (NAS100 vs US500/US30) when it happens at a real "
+            "Strategy Point (PWH/L, PDH/L, Session H/L, or a 90m Cycle H/L). From there, it's purely "
+            "waiting on the 1m for a full body-close SMR (BISI/SIBI) and CISD.\n\n"
+            "Quick checklist in case you forgot anything: Asia is one block (not 90m cycles), wicks don't "
+            "count for 1m SMR/CISD, and you take partials the instant the first index hits DOL. Ask me "
+            "about any specific step — like what to do after SMT, session timings, or No-SMT continuation — "
+            "and we'll zoom right in."
+        )
+
+    def answer_strategy_question(self, question: str) -> Dict[str, Any]:
+        """Strategy Q&A Mentor: conversational human mentoring grounded in CashMoney rules."""
+        clean_q = (question or "").strip()
+        answer = self._ask_llm_mentor(clean_q) or self._human_mentor_fallback(clean_q)
+        self._qa_history.append({"q": clean_q, "a": answer})
+        if len(self._qa_history) > 20:
+            self._qa_history = self._qa_history[-20:]
+        return {
+            "agent": "General Agent (Strategy Q&A Mentor)",
+            "question": question,
+            "answer": answer,
+            "strict_playbook": True,
+        }
+
     async def _evaluate_bias(self) -> None:
-        """Multi-timeframe alignment: Daily, 1H, 15m must agree for a strong bias."""
+        """Multi-timeframe alignment: Daily, 1H, 15m + 1H No-SMT Continuation check."""
         d_candles = synchronizer.nq_candles.get(Timeframe.D1, [])
         h1_candles = synchronizer.nq_candles.get(Timeframe.H1, [])
         m15_candles = synchronizer.nq_candles.get(Timeframe.M15, [])
@@ -708,11 +897,30 @@ class GeneralAgent(BaseAgent):
         if directions.count(directions[0]) == len(directions):
             direction = directions[0]
         else:
-            # Mixed timeframes — no tradable bias until alignment.
             direction = Direction.FLAT
 
+        # Check 1H No-SMT Continuation Rule across NQ, ES, YM
+        no_smt_note = None
+        es_d = synchronizer.es_candles.get(Timeframe.D1, [])
+        es_h1 = synchronizer.es_candles.get(Timeframe.H1, [])
+        ym_d = synchronizer.ym_candles.get(Timeframe.D1, [])
+        ym_h1 = synchronizer.ym_candles.get(Timeframe.H1, [])
+        if len(es_d) >= 2 and es_h1:
+            from ..detection import detect_no_smt_continuation
+            daily_dir = "bullish" if alignment[Timeframe.D1] == Direction.LONG else "bearish"
+            cont = detect_no_smt_continuation(
+                daily_bias=daily_dir,
+                nq_candle=h1_candles[-1],
+                es_candle=es_h1[-1],
+                ym_candle=ym_h1[-1] if ym_h1 else None,
+                pdh_by_inst={"NQ": d.high, "ES": es_d[-2].high, "YM": ym_d[-2].high if len(ym_d) >= 2 else None},
+                pdl_by_inst={"NQ": d.low, "ES": es_d[-2].low, "YM": ym_d[-2].low if len(ym_d) >= 2 else None},
+            )
+            if cont.get("continuation_shift"):
+                no_smt_note = cont["reason"]
+                direction = Direction.LONG if cont["intraday_bias"] == "short_term_bullish" else Direction.SHORT
+
         key_levels: Dict[str, float] = {}
-        # HTF liquidity / imbalance levels from the daily swing points.
         from ..detection import find_swing_points
         highs, lows = find_swing_points(d_candles)
         if highs:
@@ -725,10 +933,11 @@ class GeneralAgent(BaseAgent):
         await self.publish(
             "bias.established",
             {
-                "setup_id": None,  # engine will create/attach
+                "setup_id": None,
                 "direction": direction.value,
                 "timeframe_alignment": {k.value: v.value for k, v in alignment.items()},
                 "key_levels": key_levels,
+                "no_smt_continuation": no_smt_note,
                 "confidence": confidence,
             },
         )
@@ -737,9 +946,9 @@ class GeneralAgent(BaseAgent):
         return {
             "agent_id": self.agent_id,
             "name": "General Agent",
-            "role": "directional_bias",
-            "responsibility": "Establish daily directional bias using D, 1H, 15m multi-timeframe analysis.",
-            "output": "BiasEstablished signal -> Central Engine",
+            "role": "strategy_mentor_and_bias",
+            "responsibility": "CashMoney Strategy Q&A Mentor + Daily -> 1H -> 15m bias & 1H No-SMT continuation check.",
+            "output": "BiasEstablished signal -> Central Engine + Strategy Q&A",
             "enabled": self.enabled,
         }
 

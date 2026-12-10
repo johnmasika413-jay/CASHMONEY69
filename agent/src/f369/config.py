@@ -17,7 +17,7 @@ Body Closure vs. Wick Rules:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import time
+from datetime import datetime, time
 from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Optional
 from zoneinfo import ZoneInfo
@@ -55,6 +55,10 @@ class LiquidityPoolType(str, Enum):
     THIRTY_MIN_LOW = "thirty_min_low"
     NINETY_MIN_HIGH = "ninety_min_high"
     NINETY_MIN_LOW = "ninety_min_low"
+    NY_PM_SESSION_HIGH = "ny_pm_session_high"
+    NY_PM_SESSION_LOW = "ny_pm_session_low"
+    NY_AM_SESSION_HIGH = "ny_am_session_high"
+    NY_AM_SESSION_LOW = "ny_am_session_low"
     LONDON_SESSION_HIGH = "london_session_high"
     LONDON_SESSION_LOW = "london_session_low"
     ASIA_SESSION_HIGH = "asia_session_high"
@@ -102,13 +106,24 @@ class PatternStatus(str, Enum):
 SESSION_TIMEZONE = "America/New_York"
 SESSION_TZ = ZoneInfo(SESSION_TIMEZONE)
 
-# Session definitions (New York time)
-ASIA_SESSION_START = time(17, 0)   # 5:00 PM NY (prior evening)
-ASIA_SESSION_END = time(8, 0)      # 8:00 AM NY
-LONDON_SESSION_START = time(2, 0)  # 2:00 AM NY
-LONDON_SESSION_END = time(12, 0)   # 12:00 PM NY
-NEW_YORK_SESSION_START = time(9, 30)   # 9:30 AM NY
-NEW_YORK_SESSION_END = time(16, 0)     # 4:00 PM NY
+# Session definitions (New York time — America/New_York)
+ASIA_SESSION_START = time(18, 0)   # 18:00 NY
+ASIA_SESSION_END = time(2, 29)     # 02:29 NY (next day)
+LONDON_SESSION_START = time(2, 30) # 02:30 NY
+LONDON_SESSION_END = time(6, 59)   # 06:59 NY
+NY_AM_SESSION_START = time(7, 0)   # 07:00 NY
+NY_AM_SESSION_END = time(11, 29)   # 11:29 NY
+NY_PM_SESSION_START = time(11, 30) # 11:30 NY
+NY_PM_SESSION_END = time(16, 0)    # 16:00 NY
+
+# Continuous cycle period for 90m/30m subdivision
+CYCLE_PERIOD_START = time(2, 30)   # 02:30 NY — start of 90m cycles
+CYCLE_PERIOD_END = time(16, 0)     # 16:00 NY — end of 90m cycles
+
+# 90-minute cycle duration in minutes
+NINETY_MIN_CYCLE_MINUTES = 90
+# 30-minute cycle duration in minutes
+THIRTY_MIN_CYCLE_MINUTES = 30
 
 
 
@@ -170,6 +185,26 @@ KEY_LIQUIDITY_POOLS: Dict[LiquidityPoolType, LiquidityPoolConfig] = {
         side=LiquiditySide.SELL_SIDE,
         session=Session.LONDON,
     ),
+    LiquidityPoolType.NY_AM_SESSION_HIGH: LiquidityPoolConfig(
+        pool_type=LiquidityPoolType.NY_AM_SESSION_HIGH,
+        side=LiquiditySide.BUY_SIDE,
+        session=Session.NEW_YORK,
+    ),
+    LiquidityPoolType.NY_AM_SESSION_LOW: LiquidityPoolConfig(
+        pool_type=LiquidityPoolType.NY_AM_SESSION_LOW,
+        side=LiquiditySide.SELL_SIDE,
+        session=Session.NEW_YORK,
+    ),
+    LiquidityPoolType.NY_PM_SESSION_HIGH: LiquidityPoolConfig(
+        pool_type=LiquidityPoolType.NY_PM_SESSION_HIGH,
+        side=LiquiditySide.BUY_SIDE,
+        session=Session.NEW_YORK,
+    ),
+    LiquidityPoolType.NY_PM_SESSION_LOW: LiquidityPoolConfig(
+        pool_type=LiquidityPoolType.NY_PM_SESSION_LOW,
+        side=LiquiditySide.SELL_SIDE,
+        session=Session.NEW_YORK,
+    ),
     LiquidityPoolType.ASIA_SESSION_HIGH: LiquidityPoolConfig(
         pool_type=LiquidityPoolType.ASIA_SESSION_HIGH,
         side=LiquiditySide.BUY_SIDE,
@@ -217,6 +252,8 @@ KEY_LIQUIDITY_POOLS: Dict[LiquidityPoolType, LiquidityPoolConfig] = {
 SELL_SIDE_POOLS: FrozenSet[LiquidityPoolType] = frozenset({
     LiquidityPoolType.THIRTY_MIN_LOW,
     LiquidityPoolType.NINETY_MIN_LOW,
+    LiquidityPoolType.NY_PM_SESSION_LOW,
+    LiquidityPoolType.NY_AM_SESSION_LOW,
     LiquidityPoolType.LONDON_SESSION_LOW,
     LiquidityPoolType.ASIA_SESSION_LOW,
     LiquidityPoolType.PDL,
@@ -228,6 +265,8 @@ SELL_SIDE_POOLS: FrozenSet[LiquidityPoolType] = frozenset({
 BUY_SIDE_POOLS: FrozenSet[LiquidityPoolType] = frozenset({
     LiquidityPoolType.THIRTY_MIN_HIGH,
     LiquidityPoolType.NINETY_MIN_HIGH,
+    LiquidityPoolType.NY_PM_SESSION_HIGH,
+    LiquidityPoolType.NY_AM_SESSION_HIGH,
     LiquidityPoolType.LONDON_SESSION_HIGH,
     LiquidityPoolType.ASIA_SESSION_HIGH,
     LiquidityPoolType.PDH,
@@ -348,7 +387,6 @@ class FVGConfig:
 
 
 FVG = FVGConfig()
-FVG = FVGConfig()
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +408,120 @@ DETECTION = DetectionParams()
 
 
 # ---------------------------------------------------------------------------
+# Risk / Mindset Guard Configuration
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RiskConfig:
+    max_daily_trades: int = 3
+    max_concurrent_setups: int = 2
+    max_daily_drawdown_pct: float = 2.0
+
+
+RISK = RiskConfig()
+
+
+# ---------------------------------------------------------------------------
+# 90-Minute & 30-Minute Cycle State Tracking
+# ---------------------------------------------------------------------------
+# Dual state-tracking for cycle delivery:
+#   - 90-Minute Delivery Law: previous 90m cycle dictates how the new 90m cycle delivers.
+#   - 30-Minute Delivery Law: previous 30m cycle dictates how the new 30m cycle delivers.
+# Track High, Low, and Equilibrium (50%) of both immediately preceding cycles.
+
+
+@dataclass(frozen=True)
+class CycleData:
+    """OHLC + Equilibrium data for a completed 90m or 30m cycle."""
+    cycle_type: str  # "90m" or "30m"
+    cycle_index: int
+    start_time: datetime  # NY time
+    end_time: datetime    # NY time
+    high: float
+    low: float
+    equilibrium: float  # (high + low) / 2
+    close: float
+    delivery_direction: Optional[str] = None  # "bullish" / "bearish" / "neutral"
+
+
+@dataclass(frozen=True)
+class CycleStateSnapshot:
+    """Snapshot of previous cycle states for delivery forecasting."""
+    previous_90m_cycle: Optional[CycleData] = None
+    previous_30m_cycle: Optional[CycleData] = None
+    current_90m_cycle_index: Optional[int] = None
+    current_30m_cycle_index: Optional[int] = None
+    current_session: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Data Sync / Session Configuration
+# ---------------------------------------------------------------------------
+# Session boundaries in New York time (America/New_York).
+# Used by sync.py ny_session_bounds() and is_regular_session().
+
+
+@dataclass(frozen=True)
+class DataSyncConfig:
+    session_start: time = time(9, 30)   # 09:30 EST — NY session open
+    session_end: time = time(16, 0)     # 16:00 EST — NY session close
+
+
+DATA_SYNC = DataSyncConfig()
+
+
+# ---------------------------------------------------------------------------
+# Liquidity Urgency Hierarchy
+# ---------------------------------------------------------------------------
+# Strict prioritization for SMT evaluation at liquidity pools.
+# Higher urgency pools are evaluated first for SMT divergence.
+
+
+class LiquidityUrgency(str, Enum):
+    HIGHEST = "highest"    # PWH/PWL, PDH/PDL, London H/L, Asia H/L
+    SECONDARY = "secondary"  # 90m Cycle Highs/Lows
+    TERTIARY = "tertiary"    # 30m cycle (conditional only)
+
+
+@dataclass(frozen=True)
+class LiquidityUrgencyConfig:
+    highest_urgency_levels: List[str] = field(
+        default_factory=lambda: ["PWH", "PWL", "PDH", "PDL", "LONDON_HIGH", "LONDON_LOW", "ASIA_HIGH", "ASIA_LOW"]
+    )
+    secondary_urgency_levels: List[str] = field(
+        default_factory=lambda: ["NINETY_MIN_HIGH", "NINETY_MIN_LOW"]
+    )
+    tertiary_urgency_condition_swept_higher: bool = True  # 30m imbalance swept higher-urgency level
+    tertiary_urgency_condition_equilibrium: bool = True   # 30m imbalance at 50% EQ of previous 90m cycle
+
+
+LIQUIDITY_URGENCY = LiquidityUrgencyConfig()
+
+
+# ---------------------------------------------------------------------------
+# Manipulation Confirmation & Entry Sequence
+# ---------------------------------------------------------------------------
+# Strict sequence: SMT -> SMR -> CISD -> FVG/iFVG Entry
+
+
+@dataclass(frozen=True)
+class ManipulationSequenceConfig:
+    step_1_smt: bool = True   # SMT at key liquidity pool (urgency hierarchy)
+    step_2_smr: bool = True   # Smart Money Reversal confirmation
+    step_3_cisd: bool = True  # Change in State of Delivery
+    step_4_fvg_entry: bool = True  # FVG/iFVG after CISD = execution trigger
+
+
+MANIPULATION_SEQUENCE = ManipulationSequenceConfig()
+
+
+# ---------------------------------------------------------------------------
+# Instrument / Pair Configuration
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
 # Instrument / Pair Configuration
 # ---------------------------------------------------------------------------
 
@@ -381,13 +533,33 @@ DETECTION = DetectionParams()
 
 @dataclass(frozen=True)
 class InstrumentPair:
-    primary: str  # e.g., "NQ"
-    correlated: str  # e.g., "ES"
+    primary: str  # e.g., "NQ" (NAS100)
+    correlated: str  # e.g., "ES" (US500)
+    secondary_correlated: str = "YM"  # e.g., "YM" (US30)
     # SMT evaluation: primary takes liquidity, correlated fails (or vice versa)
     primary_sweeps_first: bool = True
 
 
-DEFAULT_PAIR = InstrumentPair(primary="NQ", correlated="ES", primary_sweeps_first=True)
+DEFAULT_PAIR = InstrumentPair(
+    primary="NQ",
+    correlated="ES",
+    secondary_correlated="YM",
+    primary_sweeps_first=True,
+)
+
+TRADINGVIEW_CHART_URL = "https://www.tradingview.com/chart/?symbol=BLACKBULL:NAS100"
+
+TRADINGVIEW_SYMBOL_URLS = {
+    "NQ": "https://www.tradingview.com/chart/?symbol=BLACKBULL:NAS100",
+    "NQ=F": "https://www.tradingview.com/chart/?symbol=BLACKBULL:NAS100",
+    "NAS100": "https://www.tradingview.com/chart/?symbol=BLACKBULL:NAS100",
+    "ES": "https://www.tradingview.com/chart/?symbol=BLACKBULL:US500",
+    "ES=F": "https://www.tradingview.com/chart/?symbol=BLACKBULL:US500",
+    "US500": "https://www.tradingview.com/chart/?symbol=BLACKBULL:US500",
+    "YM": "https://www.tradingview.com/chart/?symbol=BLACKBULL:US30",
+    "YM=F": "https://www.tradingview.com/chart/?symbol=BLACKBULL:US30",
+    "US30": "https://www.tradingview.com/chart/?symbol=BLACKBULL:US30",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -424,8 +596,17 @@ class F369Config:
     # Detection parameters (mathematical thresholds)
     detection: DetectionParams = field(default_factory=lambda: DETECTION)
 
+    # Risk limits
+    risk: RiskConfig = field(default_factory=lambda: RISK)
+
     # Instruments
     default_pair: InstrumentPair = DEFAULT_PAIR
+
+    # Data sync / session boundaries (used by sync.py)
+    data_sync: DataSyncConfig = field(default_factory=lambda: DATA_SYNC)
+
+    # Manual execution chart link
+    tradingview_chart_url: str = TRADINGVIEW_CHART_URL
 
     # Runtime flags
     enable_smt: bool = True

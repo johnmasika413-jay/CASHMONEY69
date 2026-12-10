@@ -42,6 +42,9 @@ const OptionsLab = lazy(() =>
 const PixelOffice = lazy(() =>
   import("@/pages/PixelOffice").then((m) => ({ default: m.PixelOffice })),
 );
+const CashMoneyDashboard = lazy(() =>
+  import("@/pages/CashMoneyDashboard").then((m) => ({ default: m.CashMoneyDashboard })),
+);
 
 function PageLoader() {
   return (
@@ -60,10 +63,11 @@ function wrap(Component: ComponentType) {
 }
 
 export const router = createBrowserRouter([
+  { path: "/", element: wrap(CashMoneyDashboard) },
+  { path: "/cashmoney", element: wrap(CashMoneyDashboard) },
   {
     element: <Layout />,
     children: [
-      { path: "/", element: wrap(Agent) },
       { path: "/about", element: wrap(Home) },
       { path: "/agent", element: wrap(Agent) },
       { path: "/pixel-office", element: wrap(PixelOffice) },
