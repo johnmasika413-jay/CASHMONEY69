@@ -96,7 +96,7 @@ AGENT_INSTRUCTIONS: dict[str, str] = {
         "Provides on-demand pre-session/intraday bias checks (Daily -> 1H -> 15m), session liquidity maps\n"
         "(Asia single block 18:00-02:29, London/NY AM/NY PM 90m cycles), and manual trade checklists.\n\n"
         "Detection pipeline (deterministic Python only — no LLM pattern guessing):\n"
-        "1. SMT: Strategy-Point divergence across NQ, ES, and YM (PWH/L, PDH/L, Session H/L, 90m H/L).\n"
+        "1. SMT: Strategy-Point divergence across NQ, ES, and YM (PWH/L, PDH/L, Asia H/L, London H/L, NY AM H/L, NY PM H/L, and London/NY AM/NY PM 90m Cycles 1/2/3 H/L).\n"
         "2. SMR: 1m candle body-close reversal leaving BISI (bullish FVG) or SIBI (bearish FVG).\n"
         "3. CISD: 1m full candle body-close beyond delivery swing (wicks are noise).\n\n"
         f"SMT config: required_location={CONFIG.smt.required_location}, "
@@ -301,8 +301,42 @@ def _filter_to_core_agents(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_AUTO_SCANNER_LOCK = threading.Lock()
+_AUTO_SCANNER_STARTED = False
+
+
+def _start_auto_stage_scanner() -> None:
+    """Start the always-on 15s real-time 3-index stage scanner & Telegram dispatcher."""
+    global _AUTO_SCANNER_STARTED
+    if os.environ.get("F369_DISABLE_AUTO_SCANNER") == "1":
+        return
+    with _AUTO_SCANNER_LOCK:
+        if _AUTO_SCANNER_STARTED:
+            return
+        _AUTO_SCANNER_STARTED = True
+
+    def _loop() -> None:
+        import time as _time
+
+        _time.sleep(2.0)
+        log_agent_event(
+            "alerts_agent",
+            "INFO",
+            "Auto-scanner active — watching NQ, ES, YM every 15s for real-time UI & Telegram alerts.",
+        )
+        while True:
+            try:
+                scan_stage_alerts(force_refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                log_agent_event("alerts_agent", "WARN", f"Auto-scanner tick error: {exc}")
+            _time.sleep(15.0)
+
+    threading.Thread(target=_loop, name="f369-auto-stage-scanner", daemon=True).start()
+
+
 def register_pixel_office_routes(app: FastAPI, read_auth, write_auth) -> None:
     """Mount read and mutation routes with the normal local/settings guards."""
+    _start_auto_stage_scanner()
 
     @app.get("/api/pixel-office", dependencies=[Depends(read_auth)])
     def dashboard():

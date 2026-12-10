@@ -222,8 +222,8 @@ Your sole mandate is institutional Time & Price analysis and mentoring strictly 
 SMT is ignored unless it occurs at one of these liquidity points:
 1. `PWH / PWL` (Previous Week High / Low)
 2. `PDH / PDL` (Previous Day High / Low)
-3. `Session High / Low` (Asia full block, London, NY AM, NY PM)
-4. `90-Minute Cycle High / Low` (London, NY AM, NY PM cycles)
+3. `Session High / Low` (Asia full block, London H/L, NY AM H/L, NY PM H/L)
+4. `90-Minute Cycle High / Low` (London Cycles 1, 2, 3; NY AM Cycles 1, 2, 3; NY PM Cycles 1, 2, 3)
 
 ### TOP-DOWN MULTI-TIMEFRAME LOGIC
 1. **Daily Timeframe (60% — Primary Bias & Orderflow):** Price moves from Key Liquidity to Key Imbalances (`FVG` / `BISI` / `SIBI`). A manipulation leg is only finished when there is SMT at a key liquidity pool.

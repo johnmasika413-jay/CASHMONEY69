@@ -2351,6 +2351,20 @@ export interface MarketChartMarker {
   criteria?: string | null;
 }
 
+export interface MarketChartCycleLevel {
+  date: string;
+  session: string;
+  cycle_index: number;
+  session_cycle?: number;
+  start_ny: string;
+  end_ny: string;
+  high: number;
+  low: number;
+  close: number;
+  high_ny?: string;
+  low_ny?: string;
+}
+
 export interface MarketChartResponse {
   symbol: string;
   timeframe: string;
@@ -2359,6 +2373,7 @@ export interface MarketChartResponse {
   pdl: number | null;
   previous_day: string | null;
   session_levels?: Record<string, number | null>;
+  cycle_90m_levels?: MarketChartCycleLevel[];
   current_price: number | null;
   htf_bias: string;
   zones: MarketChartZone[];

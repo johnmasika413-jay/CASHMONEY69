@@ -435,16 +435,23 @@ def compute_90m_cycle_levels(candles: List[Any]) -> List[Dict[str, Any]]:
                 "date": ny_ts.date().isoformat(),
                 "session": sess.value,
                 "cycle_index": ninety_idx,
+                "session_cycle": (ninety_idx % 3) + 1,
                 "start_ny": win_start.isoformat(),
                 "end_ny": win_end.isoformat(),
                 "high": c.high,
                 "low": c.low,
                 "close": c.close,
+                "high_ny": ny_ts.isoformat(),
+                "low_ny": ny_ts.isoformat(),
             }
         else:
             b = buckets[key]
-            b["high"] = max(b["high"], c.high)
-            b["low"] = min(b["low"], c.low)
+            if c.high > b["high"]:
+                b["high"] = c.high
+                b["high_ny"] = ny_ts.isoformat()
+            if c.low < b["low"]:
+                b["low"] = c.low
+                b["low_ny"] = ny_ts.isoformat()
             b["close"] = c.close
     return sorted(buckets.values(), key=lambda x: x["start_ny"])
 

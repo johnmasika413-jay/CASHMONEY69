@@ -224,7 +224,7 @@ export function CashMoneyDashboard() {
   useEffect(() => {
     if (activeTab !== "alerts") return;
     void fetchStageAlerts(false);
-    const id = setInterval(() => void fetchStageAlerts(false), 30000);
+    const id = setInterval(() => void fetchStageAlerts(false), 15000);
     return () => clearInterval(id);
   }, [activeTab, fetchStageAlerts]);
 
@@ -280,15 +280,18 @@ export function CashMoneyDashboard() {
           if (prev.some((x) => x.id === entry.id)) return prev;
           return [entry, ...prev].slice(0, 200);
         });
-        if (entry.level === "SIGNAL" && soundOnRef.current) {
-          playChime();
+        if (entry.level === "SIGNAL") {
+          void fetchStageAlerts(false);
+          if (soundOnRef.current) {
+            playChime();
+          }
         }
       } catch {
         // ignore malformed event
       }
     };
     return () => es.close();
-  }, []);
+  }, [fetchStageAlerts]);
 
   const fetchChart = useCallback(async () => {
     setChartLoading(true);
@@ -1392,6 +1395,22 @@ export function CashMoneyDashboard() {
                           {chart.session_levels?.london_low != null ? chart.session_levels.london_low.toFixed(2) : "—"}
                         </strong>
                       </span>
+                      <span>
+                        NY AM H/L:{" "}
+                        <strong className="font-mono text-teal-400">
+                          {chart.session_levels?.ny_am_high != null ? chart.session_levels.ny_am_high.toFixed(2) : "—"}
+                          {" / "}
+                          {chart.session_levels?.ny_am_low != null ? chart.session_levels.ny_am_low.toFixed(2) : "—"}
+                        </strong>
+                      </span>
+                      <span>
+                        NY PM H/L:{" "}
+                        <strong className="font-mono text-rose-400">
+                          {chart.session_levels?.ny_pm_high != null ? chart.session_levels.ny_pm_high.toFixed(2) : "—"}
+                          {" / "}
+                          {chart.session_levels?.ny_pm_low != null ? chart.session_levels.ny_pm_low.toFixed(2) : "—"}
+                        </strong>
+                      </span>
                     </div>
                     <a
                       href={TRADINGVIEW_CHARTS[symbol].url}
@@ -1464,6 +1483,11 @@ function DarkCandleChart({
   const asiaLow = chart?.session_levels?.asia_low ?? null;
   const londonHigh = chart?.session_levels?.london_high ?? null;
   const londonLow = chart?.session_levels?.london_low ?? null;
+  const nyAmHigh = chart?.session_levels?.ny_am_high ?? null;
+  const nyAmLow = chart?.session_levels?.ny_am_low ?? null;
+  const nyPmHigh = chart?.session_levels?.ny_pm_high ?? null;
+  const nyPmLow = chart?.session_levels?.ny_pm_low ?? null;
+  const cycles90m = chart?.cycle_90m_levels ?? [];
   const zones = chart?.zones ?? [];
   const markers = chart?.markers ?? [];
 
@@ -1488,7 +1512,7 @@ function DarkCandleChart({
     minP = Math.min(minP, c.low);
     maxP = Math.max(maxP, c.high);
   }
-  for (const lvl of [pdh, pdl, asiaHigh, asiaLow, londonHigh, londonLow]) {
+  for (const lvl of [pdh, pdl, asiaHigh, asiaLow, londonHigh, londonLow, nyAmHigh, nyAmLow, nyPmHigh, nyPmLow]) {
     if (lvl != null) {
       minP = Math.min(minP, lvl);
       maxP = Math.max(maxP, lvl);
@@ -1499,8 +1523,8 @@ function DarkCandleChart({
   maxP += pad;
 
   const w = 860;
-  const h = 340;
-  const p = { top: 28, right: 104, bottom: 28, left: 56 };
+  const h = 350;
+  const p = { top: 36, right: 114, bottom: 28, left: 56 };
   const plotW = w - p.left - p.right;
   const plotH = h - p.top - p.bottom;
   const xFor = (i: number) => p.left + (i / Math.max(candles.length - 1, 1)) * plotW;
@@ -1539,6 +1563,53 @@ function DarkCandleChart({
     return true;
   });
 
+  // London (1,2,3) and NY AM (1,2,3) 90-minute cycle boundaries & labels on intraday timeframes
+  const cycleMarkers: Array<{
+    key: string;
+    x: number;
+    label: string;
+    shortTag: string;
+    color: string;
+    low: number;
+    lowIdx: number;
+  }> = [];
+  if (chart?.timeframe !== "1d" && cycles90m.length > 0) {
+    const latestCycDate = cycles90m[cycles90m.length - 1]?.date;
+    const targetCycles = cycles90m.filter(
+      (cyc) =>
+        cyc.date === latestCycDate &&
+        (cyc.session === "london" || cyc.session === "ny_am"),
+    );
+    for (const cyc of targetCycles) {
+      const startKey = cyc.start_ny.slice(0, 16);
+      const endKey = cyc.end_ny.slice(0, 16);
+      const inCycle = candles
+        .map((c, idx) => ({ idx, ts: (c.timestamp || "").slice(0, 16), low: c.low }))
+        .filter((b) => b.ts >= startKey && b.ts < endKey);
+      if (inCycle.length === 0) continue;
+      const startIdx = inCycle[0].idx;
+      let lowIdx = inCycle[0].idx;
+      let minLow = inCycle[0].low;
+      for (const b of inCycle) {
+        if (b.low < minLow) {
+          minLow = b.low;
+          lowIdx = b.idx;
+        }
+      }
+      const num = cyc.session_cycle ?? ((cyc.cycle_index % 3) + 1);
+      const isLondon = cyc.session === "london";
+      cycleMarkers.push({
+        key: `${cyc.session}-${num}-${startKey}`,
+        x: xFor(startIdx),
+        label: isLondon ? `LDN ${num}` : `AM ${num}`,
+        shortTag: isLondon ? `L${num} L` : `AM${num} L`,
+        color: isLondon ? "#fb923c" : "#2dd4bf",
+        low: cyc.low,
+        lowIdx,
+      });
+    }
+  }
+
   const markerColor = (t: string) =>
     t === "smt" ? "#facc15" : t === "smr" ? "#38bdf8" : "#34d399";
 
@@ -1564,13 +1635,37 @@ function DarkCandleChart({
           <text
             key={`day-label-${d.index}`}
             x={d.x + 4}
-            y={14}
+            y={12}
             fill="rgba(228, 228, 231, 0.65)"
             fontSize="9"
             fontFamily="monospace"
           >
             {d.label}
           </text>
+        ))}
+        {cycleMarkers.map((cm) => (
+          <g key={cm.key}>
+            <line
+              x1={cm.x}
+              x2={cm.x}
+              y1={p.top}
+              y2={p.top + plotH}
+              stroke={cm.color}
+              strokeOpacity={0.25}
+              strokeDasharray="2 4"
+              strokeWidth={1}
+            />
+            <text
+              x={cm.x + 3}
+              y={25}
+              fill={cm.color}
+              fontSize="8.5"
+              fontWeight="bold"
+              fontFamily="monospace"
+            >
+              {cm.label}
+            </text>
+          </g>
         ))}
         {zones.map((z, i) => (
           <rect
@@ -1646,6 +1741,28 @@ function DarkCandleChart({
                       b.mins <= 419,
                   )
                   .map((b) => b.i);
+          const nyAmIndices =
+            chart?.timeframe === "1d"
+              ? [Math.max(0, candles.length - 1)]
+              : parsedBars
+                  .filter(
+                    (b) =>
+                      b.sessionDay === latestSessionDay &&
+                      b.mins >= 420 &&
+                      b.mins <= 689,
+                  )
+                  .map((b) => b.i);
+          const nyPmIndices =
+            chart?.timeframe === "1d"
+              ? [Math.max(0, candles.length - 1)]
+              : parsedBars
+                  .filter(
+                    (b) =>
+                      b.sessionDay === latestSessionDay &&
+                      b.mins >= 690 &&
+                      b.mins <= 960,
+                  )
+                  .map((b) => b.i);
 
           const rawLevels = [
             {
@@ -1690,6 +1807,41 @@ function DarkCandleChart({
               dash: "4 4",
               startIdx: pickBestIdx(londonIndices, londonLow, "low"),
             },
+            {
+              label: "NY AM H",
+              value: nyAmHigh,
+              color: "#2dd4bf",
+              dash: "4 4",
+              startIdx: pickBestIdx(nyAmIndices, nyAmHigh, "high"),
+            },
+            {
+              label: "NY AM L",
+              value: nyAmLow,
+              color: "#2dd4bf",
+              dash: "4 4",
+              startIdx: pickBestIdx(nyAmIndices, nyAmLow, "low"),
+            },
+            {
+              label: "NY PM H",
+              value: nyPmHigh,
+              color: "#fb7185",
+              dash: "4 4",
+              startIdx: pickBestIdx(nyPmIndices, nyPmHigh, "high"),
+            },
+            {
+              label: "NY PM L",
+              value: nyPmLow,
+              color: "#fb7185",
+              dash: "4 4",
+              startIdx: pickBestIdx(nyPmIndices, nyPmLow, "low"),
+            },
+            ...cycleMarkers.map((cm) => ({
+              label: cm.shortTag,
+              value: cm.low,
+              color: cm.color,
+              dash: "2 3",
+              startIdx: cm.lowIdx,
+            })),
           ]
             .filter((lvl): lvl is typeof lvl & { value: number } => lvl.value != null)
             .sort((a, b) => yFor(a.value) - yFor(b.value));
@@ -1699,7 +1851,7 @@ function DarkCandleChart({
             const lineY = yFor(lvl.value);
             const labelY = Math.min(
               p.top + plotH,
-              Math.max(lineY + 3, prevLabelY + 11),
+              Math.max(lineY + 3, prevLabelY + 10.5),
             );
             prevLabelY = labelY;
             return { ...lvl, lineY, labelY, x1: xFor(lvl.startIdx) };
@@ -1714,14 +1866,14 @@ function DarkCandleChart({
                 y2={lvl.lineY}
                 stroke={lvl.color}
                 strokeDasharray={lvl.dash}
-                strokeWidth={1.4}
+                strokeWidth={1.3}
               />
               <circle cx={lvl.x1} cy={lvl.lineY} r={2.2} fill={lvl.color} />
               <text
                 x={p.left + plotW + 6}
                 y={lvl.labelY}
                 fill={lvl.color}
-                fontSize="9.5"
+                fontSize="9"
                 fontFamily="monospace"
               >
                 {lvl.label} {lvl.value.toFixed(1)}

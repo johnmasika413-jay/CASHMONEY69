@@ -357,6 +357,10 @@ def _detect_chart_strategy_point_smt(
             "PDL": lvls.get("pdl"),
             "LONDON_HIGH": sess.get("london_high"),
             "LONDON_LOW": sess.get("london_low"),
+            "NY_AM_HIGH": sess.get("ny_am_high"),
+            "NY_AM_LOW": sess.get("ny_am_low"),
+            "NY_PM_HIGH": sess.get("ny_pm_high"),
+            "NY_PM_LOW": sess.get("ny_pm_low"),
             "ASIA_HIGH": sess.get("asia_high"),
             "ASIA_LOW": sess.get("asia_low"),
         }
@@ -369,16 +373,31 @@ def _detect_chart_strategy_point_smt(
         ("PDH", "high", "bearish"),
         ("LONDON_LOW", "low", "bullish"),
         ("LONDON_HIGH", "high", "bearish"),
+        ("NY_AM_LOW", "low", "bullish"),
+        ("NY_AM_HIGH", "high", "bearish"),
+        ("NY_PM_LOW", "low", "bullish"),
+        ("NY_PM_HIGH", "high", "bearish"),
         ("ASIA_LOW", "low", "bullish"),
         ("ASIA_HIGH", "high", "bearish"),
     ]
+
+    def _bars_after_pool(pool_name: str, bars_list: list[Candle]) -> list[Candle]:
+        if pool_name.startswith("ASIA_"):
+            return [c for c in bars_list if (2, 30) <= (c.ny_timestamp().hour, c.ny_timestamp().minute) < (18, 0)]
+        if pool_name.startswith("LONDON_"):
+            return [c for c in bars_list if (7, 0) <= (c.ny_timestamp().hour, c.ny_timestamp().minute) < (18, 0)]
+        if pool_name.startswith("NY_AM_"):
+            return [c for c in bars_list if (11, 30) <= (c.ny_timestamp().hour, c.ny_timestamp().minute) < (18, 0)]
+        if pool_name.startswith("NY_PM_"):
+            return [c for c in bars_list if (c.ny_timestamp().hour, c.ny_timestamp().minute) > (16, 0)]
+        return bars_list
 
     for pool_name, side, direction in pools:
         takers: list[tuple[str, Candle]] = []
         failers: list[str] = []
         for sym, info_d in per_sym_data.items():
             lvl = info_d.get(pool_name)
-            cur_bars = info_d.get("cur_bars") or []
+            cur_bars = _bars_after_pool(pool_name, info_d.get("cur_bars") or [])
             if lvl is None or not cur_bars:
                 continue
             hit_candle = None
@@ -417,6 +436,74 @@ def _detect_chart_strategy_point_smt(
                 "status": "confirmed",
                 "criteria": f"{direction.title()} {pool_name} SMT: {took_names} swept {pool_name} while {fail_names} held",
             }
+
+    # Fallback: check 90-minute cycle highs/lows (London 1/2/3, NY AM 1/2/3, NY PM 1/2/3)
+    cycles_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for sym, bars in candles_by_sym.items():
+        if bars:
+            cycles_by_sym[sym] = compute_90m_cycle_levels(bars)
+    if len(cycles_by_sym) >= 2:
+        ref_cycles = next(iter(cycles_by_sym.values()))
+        latest_date = ref_cycles[-1]["date"] if ref_cycles else None
+        day_cycles = [c for c in ref_cycles if c["date"] == latest_date] if latest_date else []
+        sess_names = {"london": "LDN", "ny_am": "NY AM", "ny_pm": "NY PM"}
+        for ci in range(len(day_cycles) - 1, 0, -1):
+            prev_meta = day_cycles[ci - 1]
+            cur_meta = day_cycles[ci]
+            prev_start_iso = prev_meta["start_ny"]
+            cur_start = datetime.fromisoformat(cur_meta["start_ny"])
+            cur_end = datetime.fromisoformat(cur_meta["end_ny"])
+            cyc_num = prev_meta.get("session_cycle") or ((prev_meta["cycle_index"] % 3) + 1)
+            cyc_label = f"{sess_names.get(prev_meta['session'], prev_meta['session'].upper())} {cyc_num}"
+            for side, direction in (("low", "bullish"), ("high", "bearish")):
+                takers_90: list[tuple[str, Candle]] = []
+                failers_90: list[str] = []
+                for sym, bars in candles_by_sym.items():
+                    sym_cyc = next(
+                        (c for c in cycles_by_sym.get(sym, []) if c["start_ny"] == prev_start_iso),
+                        None,
+                    )
+                    if sym_cyc is None:
+                        continue
+                    lvl = sym_cyc["low"] if side == "low" else sym_cyc["high"]
+                    cur_win = [b for b in bars if cur_start <= b.ny_timestamp() < cur_end]
+                    if not cur_win:
+                        continue
+                    hit = next(
+                        (b for b in cur_win if (b.low < lvl if side == "low" else b.high > lvl)),
+                        None,
+                    )
+                    if hit is not None:
+                        takers_90.append((sym, hit))
+                    else:
+                        failers_90.append(sym)
+                if 1 <= len(takers_90) <= 2 and len(failers_90) >= 1:
+                    took_names = ", ".join(sym_labels[s] for s, _ in takers_90)
+                    fail_names = ", ".join(sym_labels[s] for s in failers_90)
+                    ref_sym, ref_candle = next(
+                        ((s, c) for s, c in takers_90 if s == viewed_symbol),
+                        takers_90[0],
+                    )
+                    target_ts = ref_candle.timestamp
+                    idx = min(
+                        range(len(recent)),
+                        key=lambda i: abs((recent[i].timestamp - target_ts).total_seconds()),
+                    )
+                    viewed_candle = recent[idx]
+                    price = viewed_candle.low if side == "low" else viewed_candle.high
+                    pool_tag = f"{cyc_label} {side.upper()}"
+                    return {
+                        "type": "smt",
+                        "confirmed": True,
+                        "instrument": took_names,
+                        "direction": direction,
+                        "strategy_point": pool_tag,
+                        "price": price,
+                        "time_ny": viewed_candle.ny_timestamp().strftime("%H:%M"),
+                        "index": idx,
+                        "status": "confirmed",
+                        "criteria": f"{direction.title()} {pool_tag} SMT: {took_names} swept {pool_tag} while {fail_names} held",
+                    }
     return None
 
 
@@ -583,7 +670,7 @@ def get_market_chart_overlays(
         "pdl": levels["pdl"],
         "previous_day": levels["previous_day"],
         "session_levels": session_levels,
-        "cycle_90m_levels": cycle_levels[-6:] if cycle_levels else [],
+        "cycle_90m_levels": cycle_levels[-9:] if cycle_levels else [],
         "tradingview_chart_url": CONFIG.tradingview_chart_url,
         "current_price": current_price,
         "htf_bias": bias,
@@ -648,24 +735,30 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     now_ts = time.time()
     with _STAGE_ALERTS_LOCK:
         cached = _STAGE_ALERTS_CACHE.get("payload")
-        if not force_refresh and cached is not None and (now_ts - float(_STAGE_ALERTS_CACHE.get("ts", 0.0))) < 25.0:
+        if not force_refresh and cached is not None and (now_ts - float(_STAGE_ALERTS_CACHE.get("ts", 0.0))) < 12.0:
             return cached
 
     now_ny = datetime.now(SESSION_TZ)
     start_utc = (now_ny - timedelta(days=5)).astimezone(timezone.utc)
     end_utc = now_ny.astimezone(timezone.utc)
 
+    from concurrent.futures import ThreadPoolExecutor
+
     bars_15m: dict[str, list[Candle]] = {}
     bars_1m: dict[str, list[Candle]] = {}
-    for sym in ("NQ=F", "ES=F", "YM=F"):
+
+    def _safe_fetch(sym: str, tf: Timeframe) -> list[Candle]:
         try:
-            bars_15m[sym] = fetch_candles(sym, Timeframe.M15, start_utc, end_utc)
+            return fetch_candles(sym, tf, start_utc, end_utc)
         except Exception:
-            bars_15m[sym] = []
-        try:
-            bars_1m[sym] = fetch_candles(sym, Timeframe.M1, start_utc, end_utc)
-        except Exception:
-            bars_1m[sym] = []
+            return []
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs_15m = {sym: pool.submit(_safe_fetch, sym, Timeframe.M15) for sym in ("NQ=F", "ES=F", "YM=F")}
+        futs_1m = {sym: pool.submit(_safe_fetch, sym, Timeframe.M1) for sym in ("NQ=F", "ES=F", "YM=F")}
+        for sym in ("NQ=F", "ES=F", "YM=F"):
+            bars_15m[sym] = futs_15m[sym].result()
+            bars_1m[sym] = futs_1m[sym].result()
 
     ny_date_str = now_ny.date().isoformat()
     detected: list[dict[str, Any]] = []
@@ -744,15 +837,43 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         ("PDH", "high", "bearish", lambda s: per_sym_lvls.get(s, {}).get("pdh")),
         ("LONDON_LOW", "low", "bullish", lambda s: per_sym_sess.get(s, {}).get("london_low")),
         ("LONDON_HIGH", "high", "bearish", lambda s: per_sym_sess.get(s, {}).get("london_high")),
+        ("NY_AM_LOW", "low", "bullish", lambda s: per_sym_sess.get(s, {}).get("ny_am_low")),
+        ("NY_AM_HIGH", "high", "bearish", lambda s: per_sym_sess.get(s, {}).get("ny_am_high")),
+        ("NY_PM_LOW", "low", "bullish", lambda s: per_sym_sess.get(s, {}).get("ny_pm_low")),
+        ("NY_PM_HIGH", "high", "bearish", lambda s: per_sym_sess.get(s, {}).get("ny_pm_high")),
         ("ASIA_LOW", "low", "bullish", lambda s: per_sym_sess.get(s, {}).get("asia_low")),
         ("ASIA_HIGH", "high", "bearish", lambda s: per_sym_sess.get(s, {}).get("asia_high")),
     ]
+    def _bars_after_pool(pool_name: str, bars_list: list[Candle]) -> list[Candle]:
+        if pool_name.startswith("ASIA_"):
+            return [c for c in bars_list if (2, 30) <= (c.ny_timestamp().hour, c.ny_timestamp().minute) < (18, 0)]
+        if pool_name.startswith("LONDON_"):
+            return [c for c in bars_list if (7, 0) <= (c.ny_timestamp().hour, c.ny_timestamp().minute) < (18, 0)]
+        if pool_name.startswith("NY_AM_"):
+            return [c for c in bars_list if (11, 30) <= (c.ny_timestamp().hour, c.ny_timestamp().minute) < (18, 0)]
+        if pool_name.startswith("NY_PM_"):
+            return [c for c in bars_list if (c.ny_timestamp().hour, c.ny_timestamp().minute) > (16, 0)]
+        return bars_list
+
+    _POOL_DISPLAY = {
+        "PDL": "PDL",
+        "PDH": "PDH",
+        "ASIA_LOW": "Asia Session LOW",
+        "ASIA_HIGH": "Asia Session HIGH",
+        "LONDON_LOW": "London 270m Cycle LOW",
+        "LONDON_HIGH": "London 270m Cycle HIGH",
+        "NY_AM_LOW": "NY AM 270m Cycle LOW",
+        "NY_AM_HIGH": "NY AM 270m Cycle HIGH",
+        "NY_PM_LOW": "NY PM 270m Cycle LOW",
+        "NY_PM_HIGH": "NY PM 270m Cycle HIGH",
+    }
+
     for pool_name, side, direction, lvl_fn in pools:
         takers: list[tuple[str, Candle]] = []
         failers: list[str] = []
         for sym in ("NQ=F", "ES=F", "YM=F"):
             lvl = lvl_fn(sym)
-            cur_bars = per_sym_cur.get(sym) or []
+            cur_bars = _bars_after_pool(pool_name, per_sym_cur.get(sym) or [])
             if lvl is None or not cur_bars:
                 continue
             hit = next((c for c in cur_bars if (c.low < lvl if side == "low" else c.high > lvl)), None)
@@ -761,9 +882,14 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             else:
                 failers.append(sym)
         takers.sort(key=lambda x: x[1].timestamp)
-        # Keep SMT if 1-2 markets took it, or for session pools (Asia/London) if the 1st
+        # Keep SMT if 1-2 markets took it, or for session pools (Asia/London/NY AM/NY PM) if the 1st
         # market took it strictly before the 3rd market swept it (never emit for the 3rd).
-        is_session_pool = pool_name.startswith("ASIA_") or pool_name.startswith("LONDON_")
+        is_session_pool = (
+            pool_name.startswith("ASIA_")
+            or pool_name.startswith("LONDON_")
+            or pool_name.startswith("NY_AM_")
+            or pool_name.startswith("NY_PM_")
+        )
         if (1 <= len(takers) <= 2 and len(failers) >= 1) or (
             is_session_pool and len(takers) == 3 and takers[0][1].timestamp < takers[2][1].timestamp
         ):
@@ -775,6 +901,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             fail_str = " and ".join(_TV_META[s]["short"] for s in shown_failers)
             t_ny = lead_c.ny_timestamp().strftime("%H:%M")
             lvl_val = lvl_fn(lead_sym)
+            pool_label = _POOL_DISPLAY.get(pool_name, pool_name.replace("_", " "))
             detected.append({
                 "id": f"{ny_date_str}:SMT:{pool_name}:{took_str}:{t_ny}",
                 "tag": "SMT",
@@ -785,13 +912,13 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "price": lead_c.low if side == "low" else lead_c.high,
                 "level_price": lvl_val,
                 "time_ny": t_ny,
-                "title": f"{direction.title()} {pool_name.replace('_', ' ')} SMT at {t_ny} ET: {took_str} took {pool_name.replace('_', ' ')}, {fail_str} did not",
+                "title": f"{direction.title()} {pool_label} SMT at {t_ny} ET: {took_str} took {pool_label}, {fail_str} did not",
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
                 "candles": _mini_candles(bars_15m.get(lead_sym) or []),
             })
 
-    # 2b. 90-Minute Cycle H/L SMT across NQ, ES, YM (London / NY AM / NY PM)
+    # 2b. 90-Minute Cycle H/L SMT across NQ, ES, YM (London 1/2/3, NY AM 1/2/3, NY PM 1/2/3)
     cycles_by_sym: dict[str, list[dict[str, Any]]] = {}
     for sym in ("NQ=F", "ES=F", "YM=F"):
         m15 = bars_15m.get(sym) or []
@@ -801,12 +928,15 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         ref_cycles = next(iter(cycles_by_sym.values()))
         latest_cycle_date = ref_cycles[-1]["date"] if ref_cycles else None
         day_cycles = [c for c in ref_cycles if c["date"] == latest_cycle_date] if latest_cycle_date else []
+        sess_names = {"london": "London", "ny_am": "NY AM", "ny_pm": "NY PM"}
         for ci in range(1, len(day_cycles)):
             prev_meta = day_cycles[ci - 1]
             cur_meta = day_cycles[ci]
             prev_start_iso = prev_meta["start_ny"]
             cur_start = datetime.fromisoformat(cur_meta["start_ny"])
             cur_end = datetime.fromisoformat(cur_meta["end_ny"])
+            cyc_num = prev_meta.get("session_cycle") or ((prev_meta["cycle_index"] % 3) + 1)
+            cyc_label = f"{sess_names.get(prev_meta['session'], prev_meta['session'].upper())} {cyc_num}"
             prev_hm = cur_start.strftime("%H:%M")
             try:
                 prev_hm = datetime.fromisoformat(prev_start_iso).strftime("%H:%M")
@@ -856,7 +986,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "price": lead_c.low if side == "low" else lead_c.high,
                         "level_price": lvl_90_val,
                         "time_ny": t_ny,
-                        "title": f"90m {direction} SMT at {t_ny} ET: {took_str} took the {prev_hm} {side}, {fail_str} did not",
+                        "title": f"90m {direction} SMT at {t_ny} ET: {took_str} took the {cyc_label} {side} ({prev_hm}), {fail_str} did not",
                         "tv_symbol": meta["tv_symbol"],
                         "tv_url": meta["tv_url"],
                         "candles": _mini_candles(bars_15m.get(lead_sym) or []),
