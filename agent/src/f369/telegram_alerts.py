@@ -628,10 +628,22 @@ def send_stage_alert(event: dict) -> Dict[str, Any]:
             "only if 1m stop is too wide."
         )
 
+    seq_items = event.get("sequence") or []
+    seq_line = ""
+    if isinstance(seq_items, list) and seq_items:
+        parts = [
+            f"{html.escape(str(s.get('stage', '')))} {html.escape(str(s.get('time_ny', '—')))} NY"
+            for s in seq_items
+            if isinstance(s, dict) and s.get("stage") and s.get("time_ny")
+        ]
+        if parts:
+            seq_line = f"\n<b>Sequence (NY):</b> {' → '.join(parts)}"
+
     text = (
         f"<b>{emoji} CashMoney {html.escape(tag)} Alert</b>\n"
         f"<b>{title}</b>\n"
         f"<b>Market:</b> {symbol_label} · <b>TF:</b> {timeframe} · <b>Price:</b> {price_str} · <b>NY:</b> {time_ny}"
+        f"{seq_line}"
         f"{rule_hint}\n"
         f"<b>Action:</b> <a href=\"{html.escape(tv_url)}\">Open {tv_symbol} on TradingView ↗</a>\n"
         f"<i>{_ny_now()}</i>"

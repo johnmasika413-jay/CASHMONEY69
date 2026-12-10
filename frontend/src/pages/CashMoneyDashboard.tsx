@@ -38,8 +38,8 @@ type StageAlertItem = {
   tv_symbol: string;
   tv_url: string;
   telegram_sent?: boolean;
-  candles?: Array<{ open: number; high: number; low: number; close: number; time_ny?: string }>;
-};
+  sequence?: Array<{ stage: string; time_ny: string; price?: number | null }>;
+  candles?: Array<{ open: number; high: number; low: number; close: number; time_ny?: string }>;};
 
 type LiveBriefMarketSweep = {
   symbol: string;
@@ -739,11 +739,32 @@ export function CashMoneyDashboard() {
                                   {item.pair} · {item.timeframe}
                                   {item.price != null ? ` · ${item.price.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : ""}
                                 </span>
-                                <span className="font-mono text-zinc-500">{item.time_ny} ET</span>
+                                <span className="font-mono text-zinc-500">{item.time_ny} NY</span>
                                 {item.telegram_sent && (
                                   <span className="text-emerald-400">Telegram ✓</span>
                                 )}
                               </div>
+                              {item.sequence && item.sequence.length > 0 && (
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                                  {item.sequence.map((step, idx) => (
+                                    <span key={`${step.stage}-${idx}`} className="inline-flex items-center gap-1.5">
+                                      {idx > 0 && <span className="text-zinc-600">→</span>}
+                                      <span
+                                        className={cn(
+                                          "rounded px-1.5 py-0.5 font-semibold",
+                                          step.stage === "SMT"
+                                            ? "bg-amber-400/15 text-amber-300"
+                                            : step.stage === "SMR"
+                                            ? "bg-sky-400/15 text-sky-300"
+                                            : "bg-emerald-400/15 text-emerald-300",
+                                        )}
+                                      >
+                                        {step.stage} {step.time_ny} NY
+                                      </span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
@@ -1911,21 +1932,24 @@ function DarkCandleChart({
           const cy = yFor(price);
           const col = markerColor(m.type);
           const badgeY = Math.max(18, cy - 18 - (i % 2) * 16);
-          const label = `✓ ${m.type.toUpperCase()} ${price.toFixed(1)}`;
+          const timeTag = m.time_ny ? ` · ${m.time_ny} NY` : "";
+          const label = `✓ ${m.type.toUpperCase()} ${price.toFixed(1)}${timeTag}`;
+          const boxW = Math.max(96, label.length * 6.2 + 12);
+          const boxX = Math.max(p.left, Math.min(cx - boxW / 2, p.left + plotW - boxW));
           return (
             <g key={`${m.type}-${i}`}>
               <line x1={cx} x2={cx} y1={cy} y2={badgeY + 6} stroke={col} strokeWidth={1.2} strokeDasharray="2 2" />
               <circle cx={cx} cy={cy} r={4.5} fill={col} stroke="#090a0e" strokeWidth={1.5} />
               <rect
-                x={Math.min(cx - 42, p.left + plotW - 92)}
+                x={boxX}
                 y={badgeY - 11}
-                width={90}
+                width={boxW}
                 height={16}
                 rx={4}
                 fill={col}
               />
               <text
-                x={Math.min(cx - 42, p.left + plotW - 92) + 45}
+                x={boxX + boxW / 2}
                 y={badgeY}
                 textAnchor="middle"
                 fill="#090a0e"
@@ -1938,6 +1962,32 @@ function DarkCandleChart({
             </g>
           );
         })}
+        {(() => {
+          const tickCount = Math.min(6, candles.length);
+          if (tickCount < 2) return null;
+          const ticks: number[] = [];
+          for (let t = 0; t < tickCount; t++) {
+            ticks.push(Math.round((t * (candles.length - 1)) / (tickCount - 1)));
+          }
+          return ticks.map((idx) => {
+            const ts = candles[idx]?.timestamp || "";
+            const hm = ts.length >= 16 ? ts.slice(11, 16) : "";
+            if (!hm) return null;
+            return (
+              <text
+                key={`x-ny-${idx}`}
+                x={xFor(idx)}
+                y={p.top + plotH + 17}
+                textAnchor="middle"
+                fill="rgba(161, 161, 170, 0.75)"
+                fontSize="9"
+                fontFamily="monospace"
+              >
+                {hm} NY
+              </text>
+            );
+          });
+        })()}
       </svg>
     </div>
   );

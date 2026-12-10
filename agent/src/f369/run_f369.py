@@ -915,6 +915,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "timestamp": lead_c.timestamp.isoformat(),
                 "direction": direction,
                 "strategy_point": pool_label,
+                "sequence": [{"stage": "SMT", "time_ny": t_ny, "price": lead_c.low if side == "low" else lead_c.high}],
                 "title": f"{direction.title()} {pool_label} SMT at {t_ny} ET: {took_str} took {pool_label}, {fail_str} did not",
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
@@ -992,6 +993,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "timestamp": lead_c.timestamp.isoformat(),
                         "direction": direction,
                         "strategy_point": f"{cyc_label} {side} ({prev_hm})",
+                        "sequence": [{"stage": "SMT", "time_ny": t_ny, "price": lead_c.low if side == "low" else lead_c.high}],
                         "title": f"90m {direction} SMT at {t_ny} ET: {took_str} took the {cyc_label} {side} ({prev_hm}), {fail_str} did not",
                         "tv_symbol": meta["tv_symbol"],
                         "tv_url": meta["tv_url"],
@@ -1093,6 +1095,10 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                                     "time_ny": t_ny,
                                     "direction": smt_dir,
                                     "after_smt": smt_ref,
+                                    "sequence": [
+                                        {"stage": "SMT", "time_ny": smt_time_ny},
+                                        {"stage": "SMR", "time_ny": t_ny, "price": c_end.close},
+                                    ],
                                     "title": f"{smt_dir.title()} SMR (1m body-close) on {meta['label']} @ {c_end.close:,.2f} after {smt_ref} SMT — drop to 15s on TradingView if 1m stop is too wide",
                                     "tv_symbol": meta["tv_symbol"],
                                     "tv_url": meta["tv_url"],
@@ -1128,6 +1134,33 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                             cisd_res = detect_cisd(primary[: idx + 1], opp_c, break_c)
                             if cisd_res.confirmed:
                                 t_ny = break_c.ny_timestamp().strftime("%H:%M")
+                                smr_seq_entry: Optional[dict[str, Any]] = None
+                                for prev_item in detected:
+                                    if prev_item.get("tag") == "SMR" and prev_item.get("symbol") == sym:
+                                        smr_seq_entry = {
+                                            "stage": "SMR",
+                                            "time_ny": prev_item.get("time_ny"),
+                                            "price": prev_item.get("price"),
+                                        }
+                                        break
+                                if smr_seq_entry is None:
+                                    with _STAGE_ALERTS_LOCK:
+                                        for prev_item in _STAGE_ALERTS_HISTORY:
+                                            if (
+                                                prev_item.get("tag") == "SMR"
+                                                and prev_item.get("symbol") == sym
+                                                and str(prev_item.get("id", "")).startswith(f"{ny_date_str}:SMR:")
+                                            ):
+                                                smr_seq_entry = {
+                                                    "stage": "SMR",
+                                                    "time_ny": prev_item.get("time_ny"),
+                                                    "price": prev_item.get("price"),
+                                                }
+                                                break
+                                cisd_seq = [{"stage": "SMT", "time_ny": smt_time_ny}]
+                                if smr_seq_entry and smr_seq_entry.get("time_ny"):
+                                    cisd_seq.append(smr_seq_entry)
+                                cisd_seq.append({"stage": "CISD", "time_ny": t_ny, "price": break_c.close})
                                 detected.append({
                                     "id": f"{ny_date_str}:CISD:{sym}:{t_ny}",
                                     "tag": "CISD",
@@ -1140,6 +1173,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                                     "time_ny": t_ny,
                                     "direction": smt_dir,
                                     "after_smt": smt_ref,
+                                    "sequence": cisd_seq,
                                     "title": f"{smt_dir.title()} CISD (1m Body) on {meta['label']} @ {break_c.close:,.2f} after {smt_ref} SMT — 15s refinement on TradingView only if 1m stop is too wide",
                                     "tv_symbol": meta["tv_symbol"],
                                     "tv_url": meta["tv_url"],
