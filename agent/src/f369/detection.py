@@ -670,3 +670,165 @@ def check_dol_partial_hit(
         "still_pending": pending_instruments,
         "reason": "DOL not yet reached asymmetrically",
     }
+
+
+def detect_post_smt_smr_and_cisd(
+    bars_1m: List[Candle],
+    smt_ts: datetime,
+    smt_dir: str,
+) -> Dict[str, object]:
+    """CashMoney strict 1m SMR & CISD sequence after an SMT.
+
+    - Bearish (key high taken + Bearish SMT):
+      1. Identify the 1m low (and its candle body) that formed the swept high.
+      2. SMR (occurs ONCE): First 3-candle bearish imbalance (SIBI: c3.high < c1.low)
+         after that high whose displacement body breaks below the body of that 1m low.
+      3. CISD (occurs ONCE, strictly at/after SMR): First full 1m candle body close
+         below that 1m low (which now acts as resistance).
+
+    - Bullish (key low taken + Bullish SMT):
+      1. Identify the 1m high (and its candle body) that formed the swept low.
+      2. SMR (occurs ONCE): First 3-candle bullish imbalance (BISI: c3.low > c1.high)
+         after that low whose displacement body breaks above the body of that 1m high.
+      3. CISD (occurs ONCE, strictly at/after SMR): First full 1m candle body close
+         above that 1m high (which now acts as support).
+    """
+    bars = _sorted(bars_1m)
+    if len(bars) < 6:
+        return {"smr": None, "cisd": None}
+
+    dir_l = (smt_dir or "").lower()
+    if dir_l not in ("bullish", "bearish"):
+        return {"smr": None, "cisd": None}
+
+    # Find the 1m sweep window around smt_ts ([smt_ts - 15m, smt_ts + 15m])
+    win_idxs = [
+        i for i, c in enumerate(bars)
+        if abs((c.timestamp - smt_ts).total_seconds()) <= 900
+    ]
+    if not win_idxs:
+        post = [i for i, c in enumerate(bars) if c.timestamp >= smt_ts]
+        if not post:
+            return {"smr": None, "cisd": None}
+        win_idxs = post[:15]
+
+    if dir_l == "bearish":
+        # 1. Swept 1m high and the 1m low that formed that high
+        sweep_idx = max(win_idxs, key=lambda i: bars[i].high)
+        look_start = max(0, sweep_idx - 15)
+        origin_idx = min(range(look_start, sweep_idx + 1), key=lambda i: bars[i].low)
+        origin_c = bars[origin_idx]
+        origin_body = _body_low(origin_c)
+        origin_level = origin_c.low
+
+        smr_idx: Optional[int] = None
+        smr_fvg: Optional[FVGResult] = None
+        for idx in range(max(2, sweep_idx + 1), len(bars)):
+            c1, c2, c3 = bars[idx - 2], bars[idx - 1], bars[idx]
+            if c3.timestamp < smt_ts:
+                continue
+            if c3.high < c1.low and (c2.close < origin_body or c3.close < origin_body):
+                smr_idx = idx
+                smr_fvg = FVGResult(
+                    confirmed=True,
+                    status=ConfirmationStatus.CONFIRMED,
+                    fvg_type="bearish",
+                    top=c1.low,
+                    bottom=c3.high,
+                    mitigation_status="unmitigated",
+                    criteria=(
+                        f"Bearish 1m SMR: SIBI [{c3.high:.2f}, {c1.low:.2f}] took 1m low body "
+                        f"{origin_body:.2f} (from {origin_c.ny_timestamp().strftime('%H:%M')} NY)"
+                    ),
+                    candle1=c1,
+                    candle2=c2,
+                    candle3=c3,
+                )
+                break
+
+        cisd_idx: Optional[int] = None
+        if smr_idx is not None:
+            for idx in range(smr_idx, len(bars)):
+                bc = bars[idx]
+                if bc.close < bc.open and bc.close < origin_level:
+                    cisd_idx = idx
+                    break
+
+        return {
+            "smr": {
+                "idx": smr_idx,
+                "candle": bars[smr_idx],
+                "level": origin_body,
+                "fvg": smr_fvg,
+                "criteria": smr_fvg.criteria if smr_fvg else "",
+            } if smr_idx is not None else None,
+            "cisd": {
+                "idx": cisd_idx,
+                "candle": bars[cisd_idx],
+                "level": origin_level,
+                "criteria": (
+                    f"Bearish 1m CISD: body close {bars[cisd_idx].close:.2f} < 1m low "
+                    f"{origin_level:.2f} (now resistance)"
+                ),
+            } if cisd_idx is not None else None,
+        }
+
+    # Bullish: key low taken -> 1m high that formed that low
+    sweep_idx = min(win_idxs, key=lambda i: bars[i].low)
+    look_start = max(0, sweep_idx - 15)
+    origin_idx = max(range(look_start, sweep_idx + 1), key=lambda i: bars[i].high)
+    origin_c = bars[origin_idx]
+    origin_body = _body_high(origin_c)
+    origin_level = origin_c.high
+
+    smr_idx = None
+    smr_fvg = None
+    for idx in range(max(2, sweep_idx + 1), len(bars)):
+        c1, c2, c3 = bars[idx - 2], bars[idx - 1], bars[idx]
+        if c3.timestamp < smt_ts:
+            continue
+        if c3.low > c1.high and (c2.close > origin_body or c3.close > origin_body):
+            smr_idx = idx
+            smr_fvg = FVGResult(
+                confirmed=True,
+                status=ConfirmationStatus.CONFIRMED,
+                fvg_type="bullish",
+                top=c3.low,
+                bottom=c1.high,
+                mitigation_status="unmitigated",
+                criteria=(
+                    f"Bullish 1m SMR: BISI [{c1.high:.2f}, {c3.low:.2f}] took 1m high body "
+                    f"{origin_body:.2f} (from {origin_c.ny_timestamp().strftime('%H:%M')} NY)"
+                ),
+                candle1=c1,
+                candle2=c2,
+                candle3=c3,
+            )
+            break
+
+    cisd_idx = None
+    if smr_idx is not None:
+        for idx in range(smr_idx, len(bars)):
+            bc = bars[idx]
+            if bc.close > bc.open and bc.close > origin_level:
+                cisd_idx = idx
+                break
+
+    return {
+        "smr": {
+            "idx": smr_idx,
+            "candle": bars[smr_idx],
+            "level": origin_body,
+            "fvg": smr_fvg,
+            "criteria": smr_fvg.criteria if smr_fvg else "",
+        } if smr_idx is not None else None,
+        "cisd": {
+            "idx": cisd_idx,
+            "candle": bars[cisd_idx],
+            "level": origin_level,
+            "criteria": (
+                f"Bullish 1m CISD: body close {bars[cisd_idx].close:.2f} > 1m high "
+                f"{origin_level:.2f} (now support)"
+            ),
+        } if cisd_idx is not None else None,
+    }

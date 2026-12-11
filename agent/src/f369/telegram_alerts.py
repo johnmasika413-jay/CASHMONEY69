@@ -662,11 +662,15 @@ def send_stage_alert(event: dict) -> Dict[str, Any]:
         if parts:
             seq_line = f"\n<b>Sequence (NY):</b> {' → '.join(parts)}"
 
+    smt_detail = str(event.get("smt_detail") or "").strip()
+    split_line = f"\n<b>SMT Market Split:</b> {html.escape(smt_detail)}" if smt_detail else ""
+
     text = (
         f"<b>{emoji} CashMoney {html.escape(tag)} Alert</b>\n"
         f"<b>{title}</b>\n"
         f"<b>Market:</b> {symbol_label} · <b>TF:</b> {timeframe} · <b>Price:</b> {price_str} · <b>NY:</b> {time_ny}{main_ago_str}"
         f"{seq_line}"
+        f"{split_line}"
         f"{rule_hint}\n"
         f"<b>Action:</b> <a href=\"{html.escape(tv_url)}\">Open {tv_symbol} on TradingView ↗</a>\n"
         f"<i>{_ny_now()}</i>"
