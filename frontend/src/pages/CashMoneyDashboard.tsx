@@ -34,11 +34,12 @@ type StageAlertItem = {
   price: number | null;
   level_price: number | null;
   time_ny: string;
+  timestamp?: string;
   title: string;
   tv_symbol: string;
   tv_url: string;
   telegram_sent?: boolean;
-  sequence?: Array<{ stage: string; time_ny: string; price?: number | null }>;
+  sequence?: Array<{ stage: string; time_ny: string; timestamp?: string; price?: number | null }>;
   candles?: Array<{ open: number; high: number; low: number; close: number; time_ny?: string }>;};
 
 type LiveBriefMarketSweep = {
@@ -157,6 +158,38 @@ function getNyClockInfo() {
   else if (mins >= 420 && mins <= 689) session = "NY AM Session (07:00–11:29 NY)";
   else if (mins >= 690 && mins <= 960) session = "NY PM Session (11:30–16:00 NY)";
   return { nyTime: nyStr, session };
+}
+
+function formatAgo(isoTs?: string, timeNy?: string): string {
+  let eventMs: number | null = null;
+  if (isoTs) {
+    const parsed = Date.parse(isoTs);
+    if (!Number.isNaN(parsed)) eventMs = parsed;
+  }
+  if (eventMs == null && timeNy && /^\d{2}:\d{2}$/.test(timeNy)) {
+    const nyNow = new Date(new Date().toLocaleString("en-US", { timeZone: "America/New_York" }));
+    const [hh, mm] = timeNy.split(":").map(Number);
+    const candidate = new Date(nyNow);
+    candidate.setHours(hh, mm, 0, 0);
+    if (candidate.getTime() - nyNow.getTime() > 6 * 3600 * 1000) {
+      candidate.setDate(candidate.getDate() - 1);
+    }
+    const diffMins = Math.max(0, Math.floor((nyNow.getTime() - candidate.getTime()) / 60000));
+    if (diffMins < 1) return "just now";
+    if (diffMins === 1) return "1 min ago";
+    if (diffMins < 60) return `${diffMins} mins ago`;
+    const hrs = Math.floor(diffMins / 60);
+    const rem = diffMins % 60;
+    return rem > 0 ? `${hrs}h ${rem}m ago` : `${hrs}h ago`;
+  }
+  if (eventMs == null) return "";
+  const diffMins = Math.max(0, Math.floor((Date.now() - eventMs) / 60000));
+  if (diffMins < 1) return "just now";
+  if (diffMins === 1) return "1 min ago";
+  if (diffMins < 60) return `${diffMins} mins ago`;
+  const hrs = Math.floor(diffMins / 60);
+  const rem = diffMins % 60;
+  return rem > 0 ? `${hrs}h ${rem}m ago` : `${hrs}h ago`;
 }
 
 export function CashMoneyDashboard() {
@@ -739,30 +772,39 @@ export function CashMoneyDashboard() {
                                   {item.pair} · {item.timeframe}
                                   {item.price != null ? ` · ${item.price.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : ""}
                                 </span>
-                                <span className="font-mono text-zinc-500">{item.time_ny} NY</span>
+                                <span className="font-mono text-zinc-500">
+                                  {item.time_ny} NY
+                                  {(() => {
+                                    const ago = formatAgo(item.timestamp, item.time_ny);
+                                    return ago ? ` (${ago})` : "";
+                                  })()}
+                                </span>
                                 {item.telegram_sent && (
                                   <span className="text-emerald-400">Telegram ✓</span>
                                 )}
                               </div>
                               {item.sequence && item.sequence.length > 0 && (
                                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                                  {item.sequence.map((step, idx) => (
-                                    <span key={`${step.stage}-${idx}`} className="inline-flex items-center gap-1.5">
-                                      {idx > 0 && <span className="text-zinc-600">→</span>}
-                                      <span
-                                        className={cn(
-                                          "rounded px-1.5 py-0.5 font-semibold",
-                                          step.stage === "SMT"
-                                            ? "bg-amber-400/15 text-amber-300"
-                                            : step.stage === "SMR"
-                                            ? "bg-sky-400/15 text-sky-300"
-                                            : "bg-emerald-400/15 text-emerald-300",
-                                        )}
-                                      >
-                                        {step.stage} {step.time_ny} NY
+                                  {item.sequence.map((step, idx) => {
+                                    const stepAgo = formatAgo(step.timestamp, step.time_ny);
+                                    return (
+                                      <span key={`${step.stage}-${idx}`} className="inline-flex items-center gap-1.5">
+                                        {idx > 0 && <span className="text-zinc-600">→</span>}
+                                        <span
+                                          className={cn(
+                                            "rounded px-1.5 py-0.5 font-semibold",
+                                            step.stage === "SMT"
+                                              ? "bg-amber-400/15 text-amber-300"
+                                              : step.stage === "SMR"
+                                              ? "bg-sky-400/15 text-sky-300"
+                                              : "bg-emerald-400/15 text-emerald-300",
+                                          )}
+                                        >
+                                          {step.stage} {step.time_ny} NY{stepAgo ? ` (${stepAgo})` : ""}
+                                        </span>
                                       </span>
-                                    </span>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>

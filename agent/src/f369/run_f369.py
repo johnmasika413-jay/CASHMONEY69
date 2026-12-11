@@ -801,6 +801,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     "price": hit.low,
                     "level_price": pdl,
                     "time_ny": t_ny,
+                    "timestamp": hit.timestamp.isoformat(),
                     "title": f"{meta['label']} took the PDL @ {pdl:,.2f} — open {meta['tv_symbol']}",
                     "tv_symbol": meta["tv_symbol"],
                     "tv_url": meta["tv_url"],
@@ -820,6 +821,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     "price": hit.high,
                     "level_price": pdh,
                     "time_ny": t_ny,
+                    "timestamp": hit.timestamp.isoformat(),
                     "title": f"{meta['label']} took the PDH @ {pdh:,.2f} — open {meta['tv_symbol']}",
                     "tv_symbol": meta["tv_symbol"],
                     "tv_url": meta["tv_url"],
@@ -915,7 +917,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "timestamp": lead_c.timestamp.isoformat(),
                 "direction": direction,
                 "strategy_point": pool_label,
-                "sequence": [{"stage": "SMT", "time_ny": t_ny, "price": lead_c.low if side == "low" else lead_c.high}],
+                "sequence": [{"stage": "SMT", "time_ny": t_ny, "timestamp": lead_c.timestamp.isoformat(), "price": lead_c.low if side == "low" else lead_c.high}],
                 "title": f"{direction.title()} {pool_label} SMT at {t_ny} ET: {took_str} took {pool_label}, {fail_str} did not",
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
@@ -993,7 +995,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "timestamp": lead_c.timestamp.isoformat(),
                         "direction": direction,
                         "strategy_point": f"{cyc_label} {side} ({prev_hm})",
-                        "sequence": [{"stage": "SMT", "time_ny": t_ny, "price": lead_c.low if side == "low" else lead_c.high}],
+                        "sequence": [{"stage": "SMT", "time_ny": t_ny, "timestamp": lead_c.timestamp.isoformat(), "price": lead_c.low if side == "low" else lead_c.high}],
                         "title": f"90m {direction} SMT at {t_ny} ET: {took_str} took the {cyc_label} {side} ({prev_hm}), {fail_str} did not",
                         "tv_symbol": meta["tv_symbol"],
                         "tv_url": meta["tv_url"],
@@ -1093,11 +1095,12 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                                     "price": c_end.close,
                                     "level_price": c_end.close,
                                     "time_ny": t_ny,
+                                    "timestamp": c_end.timestamp.isoformat(),
                                     "direction": smt_dir,
                                     "after_smt": smt_ref,
                                     "sequence": [
-                                        {"stage": "SMT", "time_ny": smt_time_ny},
-                                        {"stage": "SMR", "time_ny": t_ny, "price": c_end.close},
+                                        {"stage": "SMT", "time_ny": smt_time_ny, "timestamp": smt_ts.isoformat()},
+                                        {"stage": "SMR", "time_ny": t_ny, "timestamp": c_end.timestamp.isoformat(), "price": c_end.close},
                                     ],
                                     "title": f"{smt_dir.title()} SMR (1m body-close) on {meta['label']} @ {c_end.close:,.2f} after {smt_ref} SMT — drop to 15s on TradingView if 1m stop is too wide",
                                     "tv_symbol": meta["tv_symbol"],
@@ -1140,6 +1143,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                                         smr_seq_entry = {
                                             "stage": "SMR",
                                             "time_ny": prev_item.get("time_ny"),
+                                            "timestamp": prev_item.get("timestamp"),
                                             "price": prev_item.get("price"),
                                         }
                                         break
@@ -1154,13 +1158,14 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                                                 smr_seq_entry = {
                                                     "stage": "SMR",
                                                     "time_ny": prev_item.get("time_ny"),
+                                                    "timestamp": prev_item.get("timestamp"),
                                                     "price": prev_item.get("price"),
                                                 }
                                                 break
-                                cisd_seq = [{"stage": "SMT", "time_ny": smt_time_ny}]
+                                cisd_seq = [{"stage": "SMT", "time_ny": smt_time_ny, "timestamp": smt_ts.isoformat()}]
                                 if smr_seq_entry and smr_seq_entry.get("time_ny"):
                                     cisd_seq.append(smr_seq_entry)
-                                cisd_seq.append({"stage": "CISD", "time_ny": t_ny, "price": break_c.close})
+                                cisd_seq.append({"stage": "CISD", "time_ny": t_ny, "timestamp": break_c.timestamp.isoformat(), "price": break_c.close})
                                 detected.append({
                                     "id": f"{ny_date_str}:CISD:{sym}:{t_ny}",
                                     "tag": "CISD",
@@ -1171,6 +1176,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                                     "price": break_c.close,
                                     "level_price": cisd_res.break_level,
                                     "time_ny": t_ny,
+                                    "timestamp": break_c.timestamp.isoformat(),
                                     "direction": smt_dir,
                                     "after_smt": smt_ref,
                                     "sequence": cisd_seq,

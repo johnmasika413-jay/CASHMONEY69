@@ -628,21 +628,44 @@ def send_stage_alert(event: dict) -> Dict[str, Any]:
             "only if 1m stop is too wide."
         )
 
+    def _format_ago(ts_iso: Optional[str]) -> str:
+        if not ts_iso:
+            return ""
+        try:
+            dt = datetime.fromisoformat(str(ts_iso).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=NY_TZ)
+            mins = max(0, int((datetime.now(NY_TZ) - dt.astimezone(NY_TZ)).total_seconds() // 60))
+            if mins < 1:
+                return "just now"
+            if mins == 1:
+                return "1 min ago"
+            if mins < 60:
+                return f"{mins} mins ago"
+            hrs, rem = divmod(mins, 60)
+            return f"{hrs}h {rem}m ago" if rem else f"{hrs}h ago"
+        except Exception:
+            return ""
+
+    main_ago = _format_ago(event.get("timestamp"))
+    main_ago_str = f" ({main_ago})" if main_ago else ""
+
     seq_items = event.get("sequence") or []
     seq_line = ""
     if isinstance(seq_items, list) and seq_items:
-        parts = [
-            f"{html.escape(str(s.get('stage', '')))} {html.escape(str(s.get('time_ny', '—')))} NY"
-            for s in seq_items
-            if isinstance(s, dict) and s.get("stage") and s.get("time_ny")
-        ]
+        parts = []
+        for s in seq_items:
+            if isinstance(s, dict) and s.get("stage") and s.get("time_ny"):
+                s_ago = _format_ago(s.get("timestamp"))
+                s_ago_str = f" ({s_ago})" if s_ago else ""
+                parts.append(f"{html.escape(str(s.get('stage', '')))} {html.escape(str(s.get('time_ny', '—')))} NY{s_ago_str}")
         if parts:
             seq_line = f"\n<b>Sequence (NY):</b> {' → '.join(parts)}"
 
     text = (
         f"<b>{emoji} CashMoney {html.escape(tag)} Alert</b>\n"
         f"<b>{title}</b>\n"
-        f"<b>Market:</b> {symbol_label} · <b>TF:</b> {timeframe} · <b>Price:</b> {price_str} · <b>NY:</b> {time_ny}"
+        f"<b>Market:</b> {symbol_label} · <b>TF:</b> {timeframe} · <b>Price:</b> {price_str} · <b>NY:</b> {time_ny}{main_ago_str}"
         f"{seq_line}"
         f"{rule_hint}\n"
         f"<b>Action:</b> <a href=\"{html.escape(tv_url)}\">Open {tv_symbol} on TradingView ↗</a>\n"
