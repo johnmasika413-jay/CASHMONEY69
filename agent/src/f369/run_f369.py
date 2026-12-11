@@ -698,6 +698,153 @@ _STAGE_ALERTS_CACHE: dict[str, Any] = {"ts": 0.0, "payload": None}
 _DISPATCHED_STAGE_ALERTS: set[str] = set()
 _STAGE_ALERTS_HISTORY: list[dict[str, Any]] = []
 
+_TV_LIVE_LOCK = threading.Lock()
+_TV_LIVE_BARS: dict[str, dict[datetime, Candle]] = {"NQ=F": {}, "ES=F": {}, "YM=F": {}}
+_TV_RAW_CLOSES: dict[str, dict[datetime, float]] = {"NQ=F": {}, "ES=F": {}, "YM=F": {}}
+_TV_BASIS: dict[str, float] = {"NQ=F": 0.0, "ES=F": 0.0, "YM=F": 0.0}
+_TV_LAST_RECEIVED: dict[str, str] = {}
+_YF_LATEST_CLOSE: dict[str, float] = {}
+
+
+def _normalize_tv_symbol(raw: str) -> Optional[tuple[str, Instrument, bool]]:
+    """Map TradingView ticker strings to (yf_symbol, Instrument, is_cfd)."""
+    s = (raw or "").strip().upper()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    if s in ("NAS100", "USTEC", "NDX", "US100", "NQ", "NQ=F", "NQ1!", "NQ2!"):
+        is_cfd = s not in ("NQ=F", "NQ1!", "NQ2!")
+        return ("NQ=F", Instrument.NQ, is_cfd)
+    if s in ("US500", "SPX500", "SPX", "ES", "ES=F", "ES1!", "ES2!"):
+        is_cfd = s not in ("ES=F", "ES1!", "ES2!")
+        return ("ES=F", Instrument.ES, is_cfd)
+    if s in ("US30", "DJ30", "DJI", "YM", "YM=F", "YM1!", "YM2!"):
+        is_cfd = s not in ("YM=F", "YM1!", "YM2!")
+        return ("YM=F", Instrument.YM, is_cfd)
+    return None
+
+
+def _parse_tv_timestamp(raw_ts: Any) -> datetime:
+    """Parse a TradingView timestamp (ISO8601 or epoch s/ms) into UTC."""
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if val > 1e12:
+            val /= 1000.0
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        txt = raw_ts.strip()
+        if txt.isdigit():
+            val = float(txt)
+            if val > 1e12:
+                val /= 1000.0
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def ingest_tradingview_tick(payload: dict[str, Any], trigger_scan: bool = True) -> dict[str, Any]:
+    """Ingest a real-time TradingView webhook bar/tick for NAS100, US500, or US30.
+
+    Merges the incoming 1m OHLCV bar into ``_TV_LIVE_BARS`` (adjusting for
+    CFD-vs-futures basis when needed) and optionally triggers an immediate
+    stage-alert scan so Telegram + UI alerts fire with 0-second feed delay.
+    """
+    raw_sym = str(payload.get("ticker") or payload.get("symbol") or "")
+    mapped = _normalize_tv_symbol(raw_sym)
+    if mapped is None:
+        raise ValueError(f"Unsupported TradingView symbol: {raw_sym!r}")
+    sym, inst, is_cfd = mapped
+
+    raw_close = payload.get("close") if payload.get("close") is not None else payload.get("price")
+    if raw_close is None:
+        raise ValueError("Payload must include 'close' or 'price'")
+    close_v = float(raw_close)
+    open_v = float(payload.get("open") if payload.get("open") is not None else close_v)
+    high_v = float(payload.get("high") if payload.get("high") is not None else max(open_v, close_v))
+    low_v = float(payload.get("low") if payload.get("low") is not None else min(open_v, close_v))
+    vol_v = float(payload.get("volume") or 0.0)
+
+    ts_utc = _parse_tv_timestamp(payload.get("time") or payload.get("timenow") or payload.get("timestamp"))
+    minute_utc = ts_utc.replace(second=0, microsecond=0)
+
+    with _TV_LIVE_LOCK:
+        basis = _TV_BASIS.get(sym, 0.0) if is_cfd else 0.0
+        if is_cfd and basis == 0.0 and sym in _YF_LATEST_CLOSE:
+            yf_c = _YF_LATEST_CLOSE[sym]
+            if yf_c > 0 and abs(yf_c - close_v) / yf_c > 0.004:
+                basis = round(yf_c - close_v, 2)
+                _TV_BASIS[sym] = basis
+        _TV_RAW_CLOSES[sym][minute_utc] = close_v
+        if len(_TV_RAW_CLOSES[sym]) > 600:
+            for old_k in sorted(_TV_RAW_CLOSES[sym].keys())[:-600]:
+                _TV_RAW_CLOSES[sym].pop(old_k, None)
+
+        adj_o = open_v + basis
+        adj_h = high_v + basis
+        adj_l = low_v + basis
+        adj_c = close_v + basis
+
+        existing = _TV_LIVE_BARS[sym].get(minute_utc)
+        if existing is not None:
+            adj_o = existing.open
+            adj_h = max(existing.high, adj_h)
+            adj_l = min(existing.low, adj_l)
+            vol_v = existing.volume + vol_v if payload.get("close") is None else max(existing.volume, vol_v)
+
+        candle = Candle(
+            instrument=inst,
+            timeframe=Timeframe.M1,
+            timestamp=minute_utc,
+            open=adj_o,
+            high=adj_h,
+            low=adj_l,
+            close=adj_c,
+            volume=vol_v,
+        )
+        object.__setattr__(candle, "timeframe", Timeframe.M1)
+        _TV_LIVE_BARS[sym][minute_utc] = candle
+        if len(_TV_LIVE_BARS[sym]) > 600:
+            for old_k in sorted(_TV_LIVE_BARS[sym].keys())[:-600]:
+                _TV_LIVE_BARS[sym].pop(old_k, None)
+        ny_str = minute_utc.astimezone(SESSION_TZ).strftime("%H:%M NY")
+        _TV_LAST_RECEIVED[sym] = datetime.now(SESSION_TZ).strftime("%H:%M:%S NY")
+
+    try:
+        synchronizer.add_candle(candle)
+    except Exception:
+        pass
+
+    if trigger_scan:
+        threading.Thread(
+            target=scan_stage_alerts,
+            kwargs={"force_refresh": True},
+            daemon=True,
+        ).start()
+
+    return {
+        "ok": True,
+        "symbol": sym,
+        "raw_symbol": raw_sym,
+        "minute_ny": ny_str,
+        "close": adj_c,
+        "basis_applied": basis,
+    }
+
+
+def get_tradingview_feed_status() -> dict[str, Any]:
+    """Return live TradingView webhook buffer status per symbol."""
+    with _TV_LIVE_LOCK:
+        return {
+            sym: {
+                "bars_buffered": len(_TV_LIVE_BARS.get(sym, {})),
+                "last_received_ny": _TV_LAST_RECEIVED.get(sym),
+                "basis": _TV_BASIS.get(sym, 0.0),
+            }
+            for sym in ("NQ=F", "ES=F", "YM=F")
+        }
+
 _TV_META = {
     "NQ=F": {
         "label": "NAS100 (NQ)",
@@ -742,7 +889,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     now_ts = time.time()
     with _STAGE_ALERTS_LOCK:
         cached = _STAGE_ALERTS_CACHE.get("payload")
-        if not force_refresh and cached is not None and (now_ts - float(_STAGE_ALERTS_CACHE.get("ts", 0.0))) < 12.0:
+        if not force_refresh and cached is not None and (now_ts - float(_STAGE_ALERTS_CACHE.get("ts", 0.0))) < 8.0:
             return cached
 
     now_ny = datetime.now(SESSION_TZ)
@@ -765,7 +912,25 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         futs_1m = {sym: pool.submit(_safe_fetch, sym, Timeframe.M1) for sym in ("NQ=F", "ES=F", "YM=F")}
         for sym in ("NQ=F", "ES=F", "YM=F"):
             bars_15m[sym] = futs_15m[sym].result()
-            bars_1m[sym] = futs_1m[sym].result()
+            yf_1m = futs_1m[sym].result()
+            if yf_1m:
+                with _TV_LIVE_LOCK:
+                    _YF_LATEST_CLOSE[sym] = yf_1m[-1].close
+                    raw_map = _TV_RAW_CLOSES.get(sym, {})
+                    for b in reversed(yf_1m[-30:]):
+                        if b.timestamp in raw_map and raw_map[b.timestamp] > 0:
+                            new_basis = round(b.close - raw_map[b.timestamp], 2)
+                            if abs(b.close - raw_map[b.timestamp]) / b.close > 0.0015:
+                                _TV_BASIS[sym] = new_basis
+                            break
+            with _TV_LIVE_LOCK:
+                tv_map = dict(_TV_LIVE_BARS.get(sym, {}))
+            if tv_map:
+                merged = {c.timestamp: c for c in yf_1m}
+                merged.update(tv_map)
+                bars_1m[sym] = sorted(merged.values(), key=lambda c: c.timestamp)
+            else:
+                bars_1m[sym] = yf_1m
 
     ny_date_str = now_ny.date().isoformat()
     detected: list[dict[str, Any]] = []
@@ -778,14 +943,18 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     pdh_sweeps: list[tuple[datetime, dict[str, Any]]] = []
     for sym in ("NQ=F", "ES=F", "YM=F"):
         m15 = bars_15m.get(sym) or []
-        if not m15:
+        m1 = bars_1m.get(sym) or []
+        ref_bars = m15 or m1
+        if not ref_bars:
             continue
-        lvls = _previous_day_levels(m15)
-        sess = _current_session_levels(m15)
+        lvls = _previous_day_levels(ref_bars)
+        sess = _current_session_levels(ref_bars)
         per_sym_lvls[sym] = lvls
         per_sym_sess[sym] = sess
+        sweep_src = m1 or m15
+        sweep_tf = "1M" if m1 else "15M"
         by_day: dict[Any, list[Candle]] = {}
-        for c in m15:
+        for c in sweep_src:
             by_day.setdefault(c.ny_timestamp().date(), []).append(c)
         days = sorted(by_day.keys())
         cur_bars = by_day[days[-1]] if days else []
@@ -804,7 +973,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     "symbol": sym,
                     "symbol_label": meta["label"],
                     "pair": meta["short"],
-                    "timeframe": "15M",
+                    "timeframe": sweep_tf,
                     "price": hit.low,
                     "level_price": pdl,
                     "time_ny": t_ny,
@@ -812,7 +981,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     "title": f"{meta['label']} took the PDL @ {pdl:,.2f} — open {meta['tv_symbol']}",
                     "tv_symbol": meta["tv_symbol"],
                     "tv_url": meta["tv_url"],
-                    "candles": _mini_candles(m15),
+                    "candles": _mini_candles(sweep_src),
                 }))
         if pdh is not None:
             hit = next((c for c in cur_bars if c.high > pdh), None)
@@ -824,7 +993,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     "symbol": sym,
                     "symbol_label": meta["label"],
                     "pair": meta["short"],
-                    "timeframe": "15M",
+                    "timeframe": sweep_tf,
                     "price": hit.high,
                     "level_price": pdh,
                     "time_ny": t_ny,
@@ -832,7 +1001,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     "title": f"{meta['label']} took the PDH @ {pdh:,.2f} — open {meta['tv_symbol']}",
                     "tv_symbol": meta["tv_symbol"],
                     "tv_url": meta["tv_url"],
-                    "candles": _mini_candles(m15),
+                    "candles": _mini_candles(sweep_src),
                 }))
 
     pdl_sweeps.sort(key=lambda x: x[0])
@@ -907,13 +1076,15 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             t_ny = lead_c.ny_timestamp().strftime("%H:%M")
             lvl_val = lvl_fn(lead_sym)
             smt_detail = f"{took_human} took {pool_label}, {fail_human} {havent}"
+            lead_tf = "1M" if bars_1m.get(lead_sym) else "15M"
+            lead_bars = (bars_1m.get(lead_sym) or bars_15m.get(lead_sym)) or []
             detected.append({
                 "id": f"{ny_date_str}:SMT:{pool_name}:{took_str}:{t_ny}",
                 "tag": "SMT",
                 "symbol": lead_sym,
                 "symbol_label": meta["label"],
                 "pair": f"{took_str} vs {fail_str}",
-                "timeframe": "15M",
+                "timeframe": lead_tf,
                 "price": lead_c.low if side == "low" else lead_c.high,
                 "level_price": lvl_val,
                 "time_ny": t_ny,
@@ -925,7 +1096,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "title": f"{direction.title()} {pool_label} SMT at {t_ny} ET — {smt_detail}",
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
-                "candles": _mini_candles(bars_15m.get(lead_sym) or []),
+                "candles": _mini_candles(lead_bars),
             })
         elif len(takers) == 3:
             invalidated_smt_prefixes.append(f"{ny_date_str}:SMT:{pool_name}:")
@@ -937,13 +1108,15 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             cont_bias = "bearish" if side == "low" else "bullish"
             split_times = ", ".join(f"{_mkt_name[s]} {c.ny_timestamp().strftime('%H:%M')}" for s, c in takers)
             smt_detail = f"All 3 took {pool_label} ({split_times}) — NO SMT, continuation {cont_dir}"
+            last_tf = "1M" if bars_1m.get(last_sym) else "15M"
+            last_bars = (bars_1m.get(last_sym) or bars_15m.get(last_sym)) or []
             detected.append({
                 "id": f"{ny_date_str}:NO_SMT:{pool_name}:{t_ny}",
                 "tag": "NO SMT",
                 "symbol": last_sym,
                 "symbol_label": meta["label"],
                 "pair": "NQ · ES · YM",
-                "timeframe": "15M",
+                "timeframe": last_tf,
                 "price": last_c.low if side == "low" else last_c.high,
                 "level_price": lvl_val,
                 "time_ny": t_ny,
@@ -954,7 +1127,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "title": f"NO SMT on {pool_label} at {t_ny} ET — All 3 markets (NASDAQ, ES, YM) took {pool_label} -> Continuation {cont_dir.title()}",
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
-                "candles": _mini_candles(bars_15m.get(last_sym) or []),
+                "candles": _mini_candles(last_bars),
             })
 
     # 2b. 90-Minute Cycle H/L SMT across NQ, ES, YM (London 1/2/3, NY AM 1/2/3, NY PM 1/2/3)
@@ -995,8 +1168,9 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     lvl = sym_cyc["low"] if side == "low" else sym_cyc["high"]
                     if lvl_90_val is None:
                         lvl_90_val = lvl
+                    sweep_src_90 = (bars_1m.get(sym) or bars_15m.get(sym)) or []
                     cur_window_bars = [
-                        b for b in (bars_15m.get(sym) or [])
+                        b for b in sweep_src_90
                         if cur_start <= b.ny_timestamp() < cur_end
                     ]
                     if not cur_window_bars:
@@ -1022,13 +1196,15 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     havent = "hasn't" if len(failers_90) == 1 else "haven't"
                     t_ny = lead_c.ny_timestamp().strftime("%H:%M")
                     smt_detail = f"{took_human} took {pool_90_label}, {fail_human} {havent}"
+                    lead_tf_90 = "1M" if bars_1m.get(lead_sym) else "15M"
+                    lead_bars_90 = (bars_1m.get(lead_sym) or bars_15m.get(lead_sym)) or []
                     detected.append({
                         "id": f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:{took_str}:{t_ny}",
                         "tag": "SMT",
                         "symbol": lead_sym,
                         "symbol_label": meta["label"],
                         "pair": f"{took_str} vs {fail_str}",
-                        "timeframe": "15M",
+                        "timeframe": lead_tf_90,
                         "price": lead_c.low if side == "low" else lead_c.high,
                         "level_price": lvl_90_val,
                         "time_ny": t_ny,
@@ -1040,7 +1216,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "title": f"90m {direction} SMT at {t_ny} ET — {smt_detail}",
                         "tv_symbol": meta["tv_symbol"],
                         "tv_url": meta["tv_url"],
-                        "candles": _mini_candles(bars_15m.get(lead_sym) or []),
+                        "candles": _mini_candles(lead_bars_90),
                     })
                 elif len(takers_90) == 3:
                     invalidated_smt_prefixes.append(f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:")
@@ -1051,13 +1227,15 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     cont_bias = "bearish" if side == "low" else "bullish"
                     split_times = ", ".join(f"{_mkt_name[s]} {c.ny_timestamp().strftime('%H:%M')}" for s, c in takers_90)
                     smt_detail = f"All 3 took {pool_90_label} ({split_times}) — NO SMT, continuation {cont_dir}"
+                    last_tf_90 = "1M" if bars_1m.get(last_sym) else "15M"
+                    last_bars_90 = (bars_1m.get(last_sym) or bars_15m.get(last_sym)) or []
                     detected.append({
                         "id": f"{ny_date_str}:NO_SMT:90M_{prev_hm}_{side.upper()}:{t_ny}",
                         "tag": "NO SMT",
                         "symbol": last_sym,
                         "symbol_label": meta["label"],
                         "pair": "NQ · ES · YM",
-                        "timeframe": "15M",
+                        "timeframe": last_tf_90,
                         "price": last_c.low if side == "low" else last_c.high,
                         "level_price": lvl_90_val,
                         "time_ny": t_ny,
@@ -1068,7 +1246,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "title": f"90m NO SMT on {pool_90_label} at {t_ny} ET — All 3 markets (NASDAQ, ES, YM) took {pool_90_label} -> Continuation {cont_dir.title()}",
                         "tv_symbol": meta["tv_symbol"],
                         "tv_url": meta["tv_url"],
-                        "candles": _mini_candles(bars_15m.get(last_sym) or []),
+                        "candles": _mini_candles(last_bars_90),
                     })
 
     # 3. 1m SMR & CISD confirmations per market — STRICTLY gated behind an active SMT,
@@ -1604,7 +1782,7 @@ async def run_live() -> None:
                 await asyncio.to_thread(scan_stage_alerts, True)
             except Exception:
                 pass
-            await asyncio.sleep(30)
+            await asyncio.sleep(10)
 
     asyncio.create_task(_stage_alert_loop())
     await orch.start()

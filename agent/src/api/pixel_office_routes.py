@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import os
 import subprocess
 import sys
@@ -14,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 _AGENT_DIR = Path(__file__).resolve().parents[2]
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from src.pixel_agents.office import OfficeManager, office_action
@@ -28,7 +30,12 @@ from src.f369.agents.mindset import MindsetAgent
 from src.f369.agents.alerts import AlertsAgent
 from src.f369.config import CONFIG
 from src.f369.models import Timeframe
-from src.f369.run_f369 import get_market_chart_overlays, scan_stage_alerts
+from src.f369.run_f369 import (
+    get_market_chart_overlays,
+    get_tradingview_feed_status,
+    ingest_tradingview_tick,
+    scan_stage_alerts,
+)
 from src.f369.telegram_alerts import send_test_alert
 from src.f369.agents.general import GENERAL_AGENT_SYSTEM_PROMPT
 from zoneinfo import ZoneInfo
@@ -506,6 +513,43 @@ def register_pixel_office_routes(app: FastAPI, read_auth, write_auth) -> None:
     def alerts_feed(refresh: bool = False):
         """Return actionable stage alerts (PDH/PDL takes, SMT, SMR, CISD) across NQ, ES, YM."""
         return scan_stage_alerts(force_refresh=refresh)
+
+    @app.get("/api/pixel-office/tradingview-status", dependencies=[Depends(read_auth)])
+    def tradingview_status():
+        """Return live TradingView webhook buffer status per symbol."""
+        return get_tradingview_feed_status()
+
+    @app.post("/api/pixel-office/tradingview-webhook")
+    async def tradingview_webhook(request: Request, secret: str | None = None):
+        """Receive real-time 1m/tick bars from TradingView (BLACKBULL:NAS100/US500/US30)."""
+        raw_body = (await request.body()).decode("utf-8", errors="replace").strip()
+        if not raw_body:
+            raise HTTPException(status_code=400, detail="Empty webhook payload")
+        try:
+            payload = json.loads(raw_body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object")
+
+        expected_secret = os.environ.get("TV_WEBHOOK_SECRET", "").strip()
+        if expected_secret:
+            provided = str(secret or payload.get("secret") or "").strip()
+            if not hmac.compare_digest(provided, expected_secret):
+                raise HTTPException(status_code=401, detail="Invalid TradingView webhook secret")
+
+        try:
+            result = ingest_tradingview_tick(payload, trigger_scan=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        log_agent_event(
+            "alerts_agent",
+            "INFO",
+            f"TV live bar ingested: {result['raw_symbol']} -> {result['symbol']} "
+            f"({result['minute_ny']}) close={result['close']:.2f} (basis={result['basis_applied']:+.2f})",
+        )
+        return result
 
     @app.post("/api/pixel-office/alerts/test", dependencies=[Depends(read_auth)])
     def alerts_test():
