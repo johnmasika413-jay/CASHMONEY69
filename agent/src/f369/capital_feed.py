@@ -194,8 +194,8 @@ def fetch_capital_candles(
     url = f"{_capital_base_url()}/api/v1/prices/{urllib.parse.quote(epic)}?{params}"
 
     raw_json = ""
-    for attempt in range(2):
-        cst, sec_token = _get_session_tokens(force_refresh=(attempt == 1), timeout=timeout)
+    for attempt in range(3):
+        cst, sec_token = _get_session_tokens(force_refresh=(attempt > 0), timeout=timeout)
         req = urllib.request.Request(
             url,
             headers={
@@ -212,7 +212,13 @@ def fetch_capital_candles(
                 _SESSION_CACHE["last_used"] = time.time()
             break
         except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403) and attempt == 0:
+            if exc.code in (401, 403, 429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            raise
+        except urllib.error.URLError:
+            if attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
                 continue
             raise
 

@@ -185,6 +185,7 @@ def fetch_candles(
     start: datetime | None = None,
     end: datetime | None = None,
     include_incomplete: bool = False,
+    allow_fallback: bool = True,
 ) -> list[Candle]:
     """Fetch OHLCV candles from OANDA (when configured) or yfinance.
 
@@ -206,8 +207,12 @@ def fetch_candles(
                     f"fetched {len(cap_candles)} real-time {timeframe.value} candles for {symbol} via Capital.com",
                 )
                 return cap_candles
+            if not allow_fallback:
+                return []
             warn(LOG_AGENT, f"Capital.com returned 0 {timeframe.value} candles for {symbol}; falling back")
         except Exception as exc:  # noqa: BLE001
+            if not allow_fallback:
+                return []
             warn(LOG_AGENT, f"Capital.com fetch failed for {symbol} {timeframe.value} ({exc}); falling back")
 
     if is_oanda_configured() and symbol.upper() in ("NQ=F", "ES=F", "YM=F"):
@@ -223,8 +228,12 @@ def fetch_candles(
                     f"fetched {len(oanda_candles)} real-time {timeframe.value} candles for {symbol} via OANDA",
                 )
                 return oanda_candles
+            if not allow_fallback:
+                return []
             warn(LOG_AGENT, f"OANDA returned 0 {timeframe.value} candles for {symbol}; falling back to yfinance")
         except Exception as exc:  # noqa: BLE001
+            if not allow_fallback:
+                return []
             warn(LOG_AGENT, f"OANDA fetch failed for {symbol} {timeframe.value} ({exc}); falling back to yfinance")
 
     # Map project timeframes to yfinance (interval, period) pairs. ``period``
@@ -513,6 +522,8 @@ def _detect_chart_strategy_point_smt(
             prev_meta = day_cycles[ci - 1]
             cur_meta = day_cycles[ci]
             prev_start_iso = prev_meta["start_ny"]
+            if now_ny < datetime.fromisoformat(prev_meta["end_ny"]):
+                continue
             cur_start = datetime.fromisoformat(cur_meta["start_ny"])
             cur_end = datetime.fromisoformat(cur_meta["end_ny"])
             cyc_num = prev_meta.get("session_cycle") or ((prev_meta["cycle_index"] % 3) + 1)
@@ -954,6 +965,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
 
     from concurrent.futures import ThreadPoolExecutor
 
+    strict_realtime = is_capital_configured() or is_oanda_configured()
     bars_15m: dict[str, list[Candle]] = {}
     bars_1m: dict[str, list[Candle]] = {}
 
@@ -965,6 +977,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 start_utc,
                 end_utc,
                 include_incomplete=(tf == Timeframe.M1),
+                allow_fallback=not strict_realtime,
             )
         except Exception:
             return []
@@ -993,6 +1006,10 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 bars_1m[sym] = sorted(merged.values(), key=lambda c: c.timestamp)
             else:
                 bars_1m[sym] = yf_1m
+
+    if strict_realtime and any(not bars_1m.get(s) for s in ("NQ=F", "ES=F", "YM=F")):
+        with _STAGE_ALERTS_LOCK:
+            return {"alerts": list(_STAGE_ALERTS_HISTORY), "updated_at_ny": now_ny.strftime("%H:%M:%S NY")}
 
     ny_date_str = now_ny.date().isoformat()
     detected: list[dict[str, Any]] = []
@@ -1073,6 +1090,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
 
     # 2. 3-Index SMT across Strategy Points (1-2 markets = SMT; 3-of-3 = NO SMT Continuation)
     invalidated_smt_prefixes: list[str] = []
+    replaced_pool_rules: list[tuple[str, str]] = []
     pools = [
         ("PDL", "low", "bullish", lambda s: per_sym_lvls.get(s, {}).get("pdl")),
         ("PDH", "high", "bearish", lambda s: per_sym_lvls.get(s, {}).get("pdh")),
@@ -1145,8 +1163,11 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 alert_title = f"{direction.title()} {pool_label} SMT at {t_ny} ET — {smt_detail}"
             lead_tf = "1M" if bars_1m.get(lead_sym) else "15M"
             lead_bars = (bars_1m.get(lead_sym) or bars_15m.get(lead_sym)) or []
+            aid = f"{ny_date_str}:SMT:{pool_name}:{took_str}:{t_ny}"
+            replaced_pool_rules.append((f"{ny_date_str}:SMT:{pool_name}:", aid))
+            invalidated_smt_prefixes.append(f"{ny_date_str}:NO_SMT:{pool_name}")
             detected.append({
-                "id": f"{ny_date_str}:SMT:{pool_name}:{took_str}:{t_ny}",
+                "id": aid,
                 "tag": "SMT",
                 "symbol": lead_sym,
                 "symbol_label": meta["label"],
@@ -1178,7 +1199,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             last_tf = "1M" if bars_1m.get(last_sym) else "15M"
             last_bars = (bars_1m.get(last_sym) or bars_15m.get(last_sym)) or []
             detected.append({
-                "id": f"{ny_date_str}:NO_SMT:{pool_name}:{t_ny}",
+                "id": f"{ny_date_str}:NO_SMT:{pool_name}",
                 "tag": "NO SMT",
                 "symbol": last_sym,
                 "symbol_label": meta["label"],
@@ -1200,9 +1221,9 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     # 2b. 90-Minute Cycle H/L SMT across NQ, ES, YM (London 1/2/3, NY AM 1/2/3, NY PM 1/2/3)
     cycles_by_sym: dict[str, list[dict[str, Any]]] = {}
     for sym in ("NQ=F", "ES=F", "YM=F"):
-        m15 = bars_15m.get(sym) or []
-        if m15:
-            cycles_by_sym[sym] = compute_90m_cycle_levels(m15)
+        src_90 = (bars_1m.get(sym) or bars_15m.get(sym)) or []
+        if src_90:
+            cycles_by_sym[sym] = compute_90m_cycle_levels(src_90)
     if len(cycles_by_sym) >= 2:
         ref_cycles = next(iter(cycles_by_sym.values()))
         latest_cycle_date = ref_cycles[-1]["date"] if ref_cycles else None
@@ -1265,8 +1286,11 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     smt_detail = f"{took_human} took {pool_90_label}, {fail_human} {havent}"
                     lead_tf_90 = "1M" if bars_1m.get(lead_sym) else "15M"
                     lead_bars_90 = (bars_1m.get(lead_sym) or bars_15m.get(lead_sym)) or []
+                    aid_90 = f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:{took_str}:{t_ny}"
+                    replaced_pool_rules.append((f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:", aid_90))
+                    invalidated_smt_prefixes.append(f"{ny_date_str}:NO_SMT:90M_{prev_hm}_{side.upper()}")
                     detected.append({
-                        "id": f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:{took_str}:{t_ny}",
+                        "id": aid_90,
                         "tag": "SMT",
                         "symbol": lead_sym,
                         "symbol_label": meta["label"],
@@ -1285,6 +1309,9 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "tv_url": meta["tv_url"],
                         "candles": _mini_candles(lead_bars_90),
                     })
+                if len(takers_90) == 0:
+                    invalidated_smt_prefixes.append(f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:")
+                    invalidated_smt_prefixes.append(f"{ny_date_str}:NO_SMT:90M_{prev_hm}_{side.upper()}")
                 elif len(takers_90) == 3:
                     invalidated_smt_prefixes.append(f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:")
                     last_sym, last_c = takers_90[-1]
@@ -1297,7 +1324,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                     last_tf_90 = "1M" if bars_1m.get(last_sym) else "15M"
                     last_bars_90 = (bars_1m.get(last_sym) or bars_15m.get(last_sym)) or []
                     detected.append({
-                        "id": f"{ny_date_str}:NO_SMT:90M_{prev_hm}_{side.upper()}:{t_ny}",
+                        "id": f"{ny_date_str}:NO_SMT:90M_{prev_hm}_{side.upper()}",
                         "tag": "NO SMT",
                         "symbol": last_sym,
                         "symbol_label": meta["label"],
@@ -1467,11 +1494,12 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         # Drop any 3rd-market PDL/PDH sweep and invalidate any prior SMT (and its SMR/CISD)
         # for pools where all 3 markets have now swept the level (NO SMT Continuation).
         dropped_sweep_ids = {item["id"] for _, item in pdl_sweeps[2:] + pdh_sweeps[2:]}
-        if dropped_sweep_ids or invalidated_smt_prefixes:
+        if dropped_sweep_ids or invalidated_smt_prefixes or replaced_pool_rules:
             _STAGE_ALERTS_HISTORY[:] = [
                 item for item in _STAGE_ALERTS_HISTORY
                 if item["id"] not in dropped_sweep_ids
                 and not any(str(item.get("id", "")).startswith(p) for p in invalidated_smt_prefixes)
+                and not any(str(item.get("id", "")).startswith(pref) and not str(item.get("id", "")).startswith(keep_id) for pref, keep_id in replaced_pool_rules)
             ]
         existing_ids = {item["id"] for item in _STAGE_ALERTS_HISTORY}
         for item in detected:
