@@ -47,6 +47,8 @@ from .engine import engine
 from .models import Candle, Instrument, Timeframe
 from .orchestrator import F369Orchestrator
 from .sync import synchronizer
+from .capital_feed import fetch_capital_candles, get_capital_status, is_capital_configured
+from .oanda_feed import fetch_oanda_candles, get_oanda_status, is_oanda_configured
 from .telegram_alerts import send_partial_alert, send_stage_alert, send_trade_alert
 
 LOG_URL = os.environ.get("PIXEL_OFFICE_LOG_URL", "http://127.0.0.1:8899/api/pixel-office/logs")
@@ -182,16 +184,49 @@ def fetch_candles(
     timeframe: Timeframe,
     start: datetime | None = None,
     end: datetime | None = None,
+    include_incomplete: bool = False,
 ) -> list[Candle]:
-    """Fetch OHLCV candles from yfinance and normalise them into ``Candle``s.
+    """Fetch OHLCV candles from OANDA (when configured) or yfinance.
 
-    Uses a yfinance ``period`` lookback (instead of a weekend-straddling
-    ``start``/``end`` date range) so the most recent trading bars are returned
-    even when the request spans a weekend/holiday with no market sessions.
-
-    Handles yfinance v1.7.0 multi-index columns (tuples like
-    ``('Open', 'NQ=F')``) and localises every timestamp to UTC.
+    When ``OANDA_API_TOKEN`` is set, fetches real-time sub-second candles for
+    ``NQ=F`` (``NAS100_USD``), ``ES=F`` (``SPX500_USD``), and ``YM=F``
+    (``US30_USD``) via OANDA v20 REST API and falls back to ``yfinance`` on
+    error or empty response.
     """
+    if is_capital_configured() and symbol.upper() in ("NQ=F", "ES=F", "YM=F"):
+        try:
+            cap_candles = fetch_capital_candles(
+                symbol,
+                timeframe,
+                include_incomplete=include_incomplete,
+            )
+            if cap_candles:
+                info(
+                    LOG_AGENT,
+                    f"fetched {len(cap_candles)} real-time {timeframe.value} candles for {symbol} via Capital.com",
+                )
+                return cap_candles
+            warn(LOG_AGENT, f"Capital.com returned 0 {timeframe.value} candles for {symbol}; falling back")
+        except Exception as exc:  # noqa: BLE001
+            warn(LOG_AGENT, f"Capital.com fetch failed for {symbol} {timeframe.value} ({exc}); falling back")
+
+    if is_oanda_configured() and symbol.upper() in ("NQ=F", "ES=F", "YM=F"):
+        try:
+            oanda_candles = fetch_oanda_candles(
+                symbol,
+                timeframe,
+                include_incomplete=include_incomplete,
+            )
+            if oanda_candles:
+                info(
+                    LOG_AGENT,
+                    f"fetched {len(oanda_candles)} real-time {timeframe.value} candles for {symbol} via OANDA",
+                )
+                return oanda_candles
+            warn(LOG_AGENT, f"OANDA returned 0 {timeframe.value} candles for {symbol}; falling back to yfinance")
+        except Exception as exc:  # noqa: BLE001
+            warn(LOG_AGENT, f"OANDA fetch failed for {symbol} {timeframe.value} ({exc}); falling back to yfinance")
+
     # Map project timeframes to yfinance (interval, period) pairs. ``period``
     # lookbacks avoid empty weekend windows by returning the most recent trading
     # bars regardless of the requested calendar dates.
@@ -887,9 +922,10 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     stream (SIGNAL) and Telegram (send_stage_alert) in a background thread.
     """
     now_ts = time.time()
+    cache_ttl = 4.0 if (is_capital_configured() or is_oanda_configured()) else 8.0
     with _STAGE_ALERTS_LOCK:
         cached = _STAGE_ALERTS_CACHE.get("payload")
-        if not force_refresh and cached is not None and (now_ts - float(_STAGE_ALERTS_CACHE.get("ts", 0.0))) < 8.0:
+        if not force_refresh and cached is not None and (now_ts - float(_STAGE_ALERTS_CACHE.get("ts", 0.0))) < cache_ttl:
             return cached
 
     now_ny = datetime.now(SESSION_TZ)
@@ -903,7 +939,13 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
 
     def _safe_fetch(sym: str, tf: Timeframe) -> list[Candle]:
         try:
-            return fetch_candles(sym, tf, start_utc, end_utc)
+            return fetch_candles(
+                sym,
+                tf,
+                start_utc,
+                end_utc,
+                include_incomplete=(tf == Timeframe.M1),
+            )
         except Exception:
             return []
 
@@ -1302,8 +1344,10 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     active_smts.sort(key=lambda x: x[1], reverse=True)
 
     if active_smts:
+        now_utc_minute = now_ny.astimezone(timezone.utc).replace(second=0, microsecond=0)
         for sym in ("NQ=F", "ES=F", "YM=F"):
-            primary = (bars_1m.get(sym) or [])[-360:]
+            raw_primary = (bars_1m.get(sym) or [])[-360:]
+            primary = [c for c in raw_primary if c.timestamp < now_utc_minute]
             if len(primary) < 6:
                 continue
             meta = _TV_META[sym]
@@ -1782,7 +1826,7 @@ async def run_live() -> None:
                 await asyncio.to_thread(scan_stage_alerts, True)
             except Exception:
                 pass
-            await asyncio.sleep(10)
+            await asyncio.sleep(5 if (is_capital_configured() or is_oanda_configured()) else 10)
 
     asyncio.create_task(_stage_alert_loop())
     await orch.start()

@@ -30,6 +30,8 @@ from src.f369.agents.mindset import MindsetAgent
 from src.f369.agents.alerts import AlertsAgent
 from src.f369.config import CONFIG
 from src.f369.models import Timeframe
+from src.f369.capital_feed import get_capital_status, is_capital_configured
+from src.f369.oanda_feed import get_oanda_status, is_oanda_configured
 from src.f369.run_f369 import (
     get_market_chart_overlays,
     get_tradingview_feed_status,
@@ -315,7 +317,7 @@ _AUTO_SCANNER_STARTED = False
 
 
 def _start_auto_stage_scanner() -> None:
-    """Start the always-on 15s real-time 3-index stage scanner & Telegram dispatcher."""
+    """Start the always-on real-time 3-index stage scanner & Telegram dispatcher."""
     global _AUTO_SCANNER_STARTED
     if os.environ.get("F369_DISABLE_AUTO_SCANNER") == "1":
         return
@@ -328,17 +330,25 @@ def _start_auto_stage_scanner() -> None:
         import time as _time
 
         _time.sleep(2.0)
+        if is_capital_configured():
+            env_label = get_capital_status().get("env", "demo").title()
+            feed_desc = f"Capital.com {env_label} (5s)"
+        elif is_oanda_configured():
+            env_label = get_oanda_status().get("env", "practice").title()
+            feed_desc = f"OANDA {env_label} (5s)"
+        else:
+            feed_desc = "yfinance (15s)"
         log_agent_event(
             "alerts_agent",
             "INFO",
-            "Auto-scanner active — watching NQ, ES, YM every 15s for real-time UI & Telegram alerts.",
+            f"Auto-scanner active — watching NQ, ES, YM via {feed_desc} for real-time UI & Telegram alerts.",
         )
         while True:
             try:
                 scan_stage_alerts(force_refresh=True)
             except Exception as exc:  # noqa: BLE001
                 log_agent_event("alerts_agent", "WARN", f"Auto-scanner tick error: {exc}")
-            _time.sleep(15.0)
+            _time.sleep(5.0 if (is_capital_configured() or is_oanda_configured()) else 15.0)
 
     threading.Thread(target=_loop, name="f369-auto-stage-scanner", daemon=True).start()
 
@@ -518,6 +528,15 @@ def register_pixel_office_routes(app: FastAPI, read_auth, write_auth) -> None:
     def tradingview_status():
         """Return live TradingView webhook buffer status per symbol."""
         return get_tradingview_feed_status()
+
+    @app.get("/api/pixel-office/feed-status", dependencies=[Depends(read_auth)])
+    def feed_status():
+        """Return active real-time market data feed status (Capital.com + OANDA + TradingView)."""
+        return {
+            "capital": get_capital_status(),
+            "oanda": get_oanda_status(),
+            "tradingview": get_tradingview_feed_status(),
+        }
 
     @app.post("/api/pixel-office/tradingview-webhook")
     async def tradingview_webhook(request: Request, secret: str | None = None):
