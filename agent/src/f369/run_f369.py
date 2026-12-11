@@ -840,7 +840,8 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     detected.extend(item for _, item in pdl_sweeps[:2])
     detected.extend(item for _, item in pdh_sweeps[:2])
 
-    # 2. 3-Index SMT across Strategy Points (ONLY when 1-2 markets take a pool and >=1 holds; 3-of-3 = NO SMT)
+    # 2. 3-Index SMT across Strategy Points (1-2 markets = SMT; 3-of-3 = NO SMT Continuation)
+    invalidated_smt_prefixes: list[str] = []
     pools = [
         ("PDL", "low", "bullish", lambda s: per_sym_lvls.get(s, {}).get("pdl")),
         ("PDH", "high", "bearish", lambda s: per_sym_lvls.get(s, {}).get("pdh")),
@@ -893,28 +894,18 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         takers.sort(key=lambda x: x[1].timestamp)
         # Keep SMT if 1-2 markets took it, or for session pools (Asia/London/NY AM/NY PM) if the 1st
         # market took it strictly before the 3rd market swept it (never emit for the 3rd).
-        is_session_pool = (
-            pool_name.startswith("ASIA_")
-            or pool_name.startswith("LONDON_")
-            or pool_name.startswith("NY_AM_")
-            or pool_name.startswith("NY_PM_")
-        )
-        if (1 <= len(takers) <= 2 and len(failers) >= 1) or (
-            is_session_pool and len(takers) == 3 and takers[0][1].timestamp < takers[2][1].timestamp
-        ):
-            shown_takers = takers[:1] if len(takers) == 3 else takers
-            shown_failers = [s for s in ("NQ=F", "ES=F", "YM=F") if s not in {sym for sym, _ in shown_takers}]
-            lead_sym, lead_c = shown_takers[0]
+        _mkt_name = {"NQ=F": "NASDAQ", "ES=F": "ES", "YM=F": "YM"}
+        pool_label = _POOL_DISPLAY.get(pool_name, pool_name.replace("_", " "))
+        if 1 <= len(takers) <= 2 and len(failers) >= 1:
+            lead_sym, lead_c = takers[0]
             meta = _TV_META[lead_sym]
-            _mkt_name = {"NQ=F": "NASDAQ", "ES=F": "ES", "YM=F": "YM"}
-            took_str = "/".join(_TV_META[s]["short"] for s, _ in shown_takers)
-            fail_str = " and ".join(_TV_META[s]["short"] for s in shown_failers)
-            took_human = " and ".join(_mkt_name[s] for s, _ in shown_takers)
-            fail_human = " and ".join(_mkt_name[s] for s in shown_failers)
-            havent = "hasn't" if len(shown_failers) == 1 else "haven't"
+            took_str = "/".join(_TV_META[s]["short"] for s, _ in takers)
+            fail_str = " and ".join(_TV_META[s]["short"] for s in failers)
+            took_human = " and ".join(_mkt_name[s] for s, _ in takers)
+            fail_human = " and ".join(_mkt_name[s] for s in failers)
+            havent = "hasn't" if len(failers) == 1 else "haven't"
             t_ny = lead_c.ny_timestamp().strftime("%H:%M")
             lvl_val = lvl_fn(lead_sym)
-            pool_label = _POOL_DISPLAY.get(pool_name, pool_name.replace("_", " "))
             smt_detail = f"{took_human} took {pool_label}, {fail_human} {havent}"
             detected.append({
                 "id": f"{ny_date_str}:SMT:{pool_name}:{took_str}:{t_ny}",
@@ -935,6 +926,35 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
                 "candles": _mini_candles(bars_15m.get(lead_sym) or []),
+            })
+        elif len(takers) == 3:
+            invalidated_smt_prefixes.append(f"{ny_date_str}:SMT:{pool_name}:")
+            last_sym, last_c = takers[-1]
+            meta = _TV_META[last_sym]
+            t_ny = last_c.ny_timestamp().strftime("%H:%M")
+            lvl_val = lvl_fn(last_sym)
+            cont_dir = "lower" if side == "low" else "higher"
+            cont_bias = "bearish" if side == "low" else "bullish"
+            split_times = ", ".join(f"{_mkt_name[s]} {c.ny_timestamp().strftime('%H:%M')}" for s, c in takers)
+            smt_detail = f"All 3 took {pool_label} ({split_times}) — NO SMT, continuation {cont_dir}"
+            detected.append({
+                "id": f"{ny_date_str}:NO_SMT:{pool_name}:{t_ny}",
+                "tag": "NO SMT",
+                "symbol": last_sym,
+                "symbol_label": meta["label"],
+                "pair": "NQ · ES · YM",
+                "timeframe": "15M",
+                "price": last_c.low if side == "low" else last_c.high,
+                "level_price": lvl_val,
+                "time_ny": t_ny,
+                "timestamp": last_c.timestamp.isoformat(),
+                "direction": cont_bias,
+                "strategy_point": pool_label,
+                "smt_detail": smt_detail,
+                "title": f"NO SMT on {pool_label} at {t_ny} ET — All 3 markets (NASDAQ, ES, YM) took {pool_label} -> Continuation {cont_dir.title()}",
+                "tv_symbol": meta["tv_symbol"],
+                "tv_url": meta["tv_url"],
+                "candles": _mini_candles(bars_15m.get(last_sym) or []),
             })
 
     # 2b. 90-Minute Cycle H/L SMT across NQ, ES, YM (London 1/2/3, NY AM 1/2/3, NY PM 1/2/3)
@@ -989,17 +1009,18 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         takers_90.append((sym, hit))
                     else:
                         failers_90.append(sym)
+                takers_90.sort(key=lambda x: x[1].timestamp)
+                _mkt_name = {"NQ=F": "NASDAQ", "ES=F": "ES", "YM=F": "YM"}
+                pool_90_label = f"{cyc_label} {side} ({prev_hm})"
                 if 1 <= len(takers_90) <= 2 and len(failers_90) >= 1:
                     lead_sym, lead_c = takers_90[0]
                     meta = _TV_META[lead_sym]
-                    _mkt_name = {"NQ=F": "NASDAQ", "ES=F": "ES", "YM=F": "YM"}
                     took_str = "/".join(_TV_META[s]["short"] for s, _ in takers_90)
                     fail_str = " and ".join(_TV_META[s]["short"] for s in failers_90)
                     took_human = " and ".join(_mkt_name[s] for s, _ in takers_90)
                     fail_human = " and ".join(_mkt_name[s] for s in failers_90)
                     havent = "hasn't" if len(failers_90) == 1 else "haven't"
                     t_ny = lead_c.ny_timestamp().strftime("%H:%M")
-                    pool_90_label = f"{cyc_label} {side} ({prev_hm})"
                     smt_detail = f"{took_human} took {pool_90_label}, {fail_human} {havent}"
                     detected.append({
                         "id": f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:{took_str}:{t_ny}",
@@ -1021,13 +1042,43 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                         "tv_url": meta["tv_url"],
                         "candles": _mini_candles(bars_15m.get(lead_sym) or []),
                     })
+                elif len(takers_90) == 3:
+                    invalidated_smt_prefixes.append(f"{ny_date_str}:SMT:90M_{prev_hm}_{side.upper()}:")
+                    last_sym, last_c = takers_90[-1]
+                    meta = _TV_META[last_sym]
+                    t_ny = last_c.ny_timestamp().strftime("%H:%M")
+                    cont_dir = "lower" if side == "low" else "higher"
+                    cont_bias = "bearish" if side == "low" else "bullish"
+                    split_times = ", ".join(f"{_mkt_name[s]} {c.ny_timestamp().strftime('%H:%M')}" for s, c in takers_90)
+                    smt_detail = f"All 3 took {pool_90_label} ({split_times}) — NO SMT, continuation {cont_dir}"
+                    detected.append({
+                        "id": f"{ny_date_str}:NO_SMT:90M_{prev_hm}_{side.upper()}:{t_ny}",
+                        "tag": "NO SMT",
+                        "symbol": last_sym,
+                        "symbol_label": meta["label"],
+                        "pair": "NQ · ES · YM",
+                        "timeframe": "15M",
+                        "price": last_c.low if side == "low" else last_c.high,
+                        "level_price": lvl_90_val,
+                        "time_ny": t_ny,
+                        "timestamp": last_c.timestamp.isoformat(),
+                        "direction": cont_bias,
+                        "strategy_point": pool_90_label,
+                        "smt_detail": smt_detail,
+                        "title": f"90m NO SMT on {pool_90_label} at {t_ny} ET — All 3 markets (NASDAQ, ES, YM) took {pool_90_label} -> Continuation {cont_dir.title()}",
+                        "tv_symbol": meta["tv_symbol"],
+                        "tv_url": meta["tv_url"],
+                        "candles": _mini_candles(bars_15m.get(last_sym) or []),
+                    })
 
     # 3. 1m SMR & CISD confirmations per market — STRICTLY gated behind an active SMT,
     # firing ONCE per SMT and only in real time on the latest 1m candle.
     with _STAGE_ALERTS_LOCK:
         history_smts = [
             dict(item) for item in _STAGE_ALERTS_HISTORY
-            if item.get("tag") == "SMT" and str(item.get("id", "")).startswith(f"{ny_date_str}:SMT:")
+            if item.get("tag") == "SMT"
+            and str(item.get("id", "")).startswith(f"{ny_date_str}:SMT:")
+            and not any(str(item.get("id", "")).startswith(p) for p in invalidated_smt_prefixes)
         ]
     smt_candidates_by_id: dict[str, dict[str, Any]] = {}
     for item in history_smts + [d for d in detected if d.get("tag") == "SMT"]:
@@ -1166,13 +1217,14 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
     # Deduplicate, dispatch new alerts to SSE + Telegram, and merge into history
     newly_triggered: list[dict[str, Any]] = []
     with _STAGE_ALERTS_LOCK:
-        # Never remove earlier SMTs (Asia, London, 90m) that already occurred;
-        # only drop any 3rd-market PDL/PDH sweep if it was previously recorded.
+        # Drop any 3rd-market PDL/PDH sweep and invalidate any prior SMT (and its SMR/CISD)
+        # for pools where all 3 markets have now swept the level (NO SMT Continuation).
         dropped_sweep_ids = {item["id"] for _, item in pdl_sweeps[2:] + pdh_sweeps[2:]}
-        if dropped_sweep_ids:
+        if dropped_sweep_ids or invalidated_smt_prefixes:
             _STAGE_ALERTS_HISTORY[:] = [
                 item for item in _STAGE_ALERTS_HISTORY
                 if item["id"] not in dropped_sweep_ids
+                and not any(str(item.get("id", "")).startswith(p) for p in invalidated_smt_prefixes)
             ]
         existing_ids = {item["id"] for item in _STAGE_ALERTS_HISTORY}
         for item in detected:

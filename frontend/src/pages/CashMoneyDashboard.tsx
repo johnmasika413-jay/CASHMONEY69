@@ -750,6 +750,8 @@ export function CashMoneyDashboard() {
                           ? "bg-sky-400/20 text-sky-300 ring-1 ring-sky-400/40"
                           : item.tag === "SMT"
                           ? "bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40"
+                          : item.tag === "NO SMT"
+                          ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40"
                           : item.tag === "SMR"
                           ? "bg-violet-400/20 text-violet-300 ring-1 ring-violet-400/40"
                           : "bg-emerald-400/20 text-emerald-300 ring-1 ring-emerald-400/40";

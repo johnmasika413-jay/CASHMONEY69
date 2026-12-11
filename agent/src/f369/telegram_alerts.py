@@ -607,6 +607,7 @@ def send_stage_alert(event: dict) -> Dict[str, Any]:
         "PDL": "🎯",
         "PDH": "🎯",
         "SMT": "⚡",
+        "NO SMT": "➡️",
         "SMR": "🔄",
         "CISD": "✅",
     }
@@ -616,6 +617,12 @@ def send_stage_alert(event: dict) -> Dict[str, Any]:
         rule_hint = (
             "\n<b>1m / 15s Rule:</b> Wait for 1m body-close SMR (BISI/SIBI) + CISD; "
             "drop to 15s on TradingView only if 1m displacement is too fast or stop is too wide."
+        )
+    elif tag == "NO SMT":
+        cont_dir = "LOWER" if str(event.get("direction") or "").lower() == "bearish" else "HIGHER"
+        rule_hint = (
+            f"\n<b>No-SMT Continuation Rule:</b> All 3 markets (NASDAQ, ES, YM) swept this level — "
+            f"NO SMT divergence, expect continuation {cont_dir} until a key opposing liquidity pool or imbalance."
         )
     elif tag == "SMR":
         rule_hint = (
