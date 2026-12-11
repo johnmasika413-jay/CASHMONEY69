@@ -234,7 +234,12 @@ export function CashMoneyDashboard() {
       const res = await fetch(`/api/pixel-office/alerts-feed?refresh=${force ? "1" : "0"}`);
       if (!res.ok) return;
       const data = (await res.json()) as { alerts?: StageAlertItem[]; updated_at_ny?: string };
-      const items = data.alerts ?? [];
+      const items = [...(data.alerts ?? [])].sort((a, b) => {
+        const ta = a.timestamp ? Date.parse(a.timestamp) : 0;
+        const tb = b.timestamp ? Date.parse(b.timestamp) : 0;
+        if (tb !== ta) return tb - ta;
+        return (b.time_ny || "").localeCompare(a.time_ny || "");
+      });
       let hasNew = false;
       for (const item of items) {
         if (!seenStageIdsRef.current.has(item.id)) {
@@ -1453,7 +1458,7 @@ export function CashMoneyDashboard() {
                         </strong>
                       </span>
                       <span>
-                        London H/L:{" "}
+                        London 270m H/L:{" "}
                         <strong className="font-mono text-orange-400">
                           {chart.session_levels?.london_high != null ? chart.session_levels.london_high.toFixed(2) : "—"}
                           {" / "}
@@ -1589,7 +1594,7 @@ function DarkCandleChart({
 
   const w = 860;
   const h = 350;
-  const p = { top: 36, right: 114, bottom: 28, left: 56 };
+  const p = { top: 36, right: 126, bottom: 28, left: 56 };
   const plotW = w - p.left - p.right;
   const plotH = h - p.top - p.bottom;
   const xFor = (i: number) => p.left + (i / Math.max(candles.length - 1, 1)) * plotW;
@@ -1859,14 +1864,14 @@ function DarkCandleChart({
               startIdx: pickBestIdx(asiaIndices, asiaLow, "low"),
             },
             {
-              label: "LON H",
+              label: "LON 270m H",
               value: londonHigh,
               color: "#fb923c",
               dash: "4 4",
               startIdx: pickBestIdx(londonIndices, londonHigh, "high"),
             },
             {
-              label: "LON L",
+              label: "LON 270m L",
               value: londonLow,
               color: "#fb923c",
               dash: "4 4",

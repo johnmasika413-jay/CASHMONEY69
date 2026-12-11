@@ -357,7 +357,9 @@ def _current_session_levels(candles: list[Candle]) -> dict[str, Optional[float]]
     London 02:30-06:59, NY AM 07:00-11:29, NY PM 11:30-16:00).
 
     Asia bars from 18:00-23:59 NY are grouped with the next calendar day's
-    session so the full Asia block (18:00-02:29) stays intact.
+    session so the full Asia block (18:00-02:29) stays intact. On the active
+    session day, each session's High/Low stays ``None`` until that session
+    closes in New York time (Asia 02:30, London 270m 07:00, NY AM 11:30, NY PM 16:00).
     """
     if not candles:
         return compute_session_levels(candles)
@@ -368,7 +370,25 @@ def _current_session_levels(candles: list[Candle]) -> dict[str, Optional[float]]
 
     latest_day = max(_session_day(c) for c in candles)
     day_candles = [c for c in candles if _session_day(c) == latest_day]
-    return compute_session_levels(day_candles)
+    levels = compute_session_levels(day_candles)
+
+    now_ny = datetime.now(SESSION_TZ)
+    today_session_day = (now_ny + timedelta(days=1)).date() if now_ny.hour >= 18 else now_ny.date()
+    if latest_day == today_session_day:
+        hm = (now_ny.hour, now_ny.minute)
+        if now_ny.hour >= 18 or hm < (2, 30):
+            levels["asia_high"] = None
+            levels["asia_low"] = None
+        if now_ny.hour >= 18 or hm < (7, 0):
+            levels["london_high"] = None
+            levels["london_low"] = None
+        if now_ny.hour >= 18 or hm < (11, 30):
+            levels["ny_am_high"] = None
+            levels["ny_am_low"] = None
+        if now_ny.hour >= 18 or hm < (16, 0):
+            levels["ny_pm_high"] = None
+            levels["ny_pm_low"] = None
+    return levels
 
 
 def _detect_chart_strategy_point_smt(
@@ -989,11 +1009,11 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         ref_bars = m15 or m1
         if not ref_bars:
             continue
+        sweep_src = m1 or m15
         lvls = _previous_day_levels(ref_bars)
-        sess = _current_session_levels(ref_bars)
+        sess = _current_session_levels(sweep_src)
         per_sym_lvls[sym] = lvls
         per_sym_sess[sym] = sess
-        sweep_src = m1 or m15
         sweep_tf = "1M" if m1 else "15M"
         by_day: dict[Any, list[Candle]] = {}
         for c in sweep_src:
@@ -1081,8 +1101,8 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         "PDH": "PDH",
         "ASIA_LOW": "Asia Session LOW",
         "ASIA_HIGH": "Asia Session HIGH",
-        "LONDON_LOW": "London 270m Cycle LOW",
-        "LONDON_HIGH": "London 270m Cycle HIGH",
+        "LONDON_LOW": "London Low (270m)",
+        "LONDON_HIGH": "London High (270m)",
         "NY_AM_LOW": "NY AM 270m Cycle LOW",
         "NY_AM_HIGH": "NY AM 270m Cycle HIGH",
         "NY_PM_LOW": "NY PM 270m Cycle LOW",
@@ -1117,7 +1137,12 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             havent = "hasn't" if len(failers) == 1 else "haven't"
             t_ny = lead_c.ny_timestamp().strftime("%H:%M")
             lvl_val = lvl_fn(lead_sym)
-            smt_detail = f"{took_human} took {pool_label}, {fail_human} {havent}"
+            if pool_name in ("LONDON_HIGH", "LONDON_LOW"):
+                smt_detail = f"{pool_label} was taken by {took_human}, not by {fail_human}"
+                alert_title = f"{pool_label} was taken by {took_human} at {t_ny} ET, not by {fail_human} ({direction.title()} SMT)"
+            else:
+                smt_detail = f"{took_human} took {pool_label}, {fail_human} {havent}"
+                alert_title = f"{direction.title()} {pool_label} SMT at {t_ny} ET — {smt_detail}"
             lead_tf = "1M" if bars_1m.get(lead_sym) else "15M"
             lead_bars = (bars_1m.get(lead_sym) or bars_15m.get(lead_sym)) or []
             detected.append({
@@ -1135,7 +1160,7 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
                 "strategy_point": pool_label,
                 "smt_detail": smt_detail,
                 "sequence": [{"stage": "SMT", "time_ny": t_ny, "timestamp": lead_c.timestamp.isoformat(), "price": lead_c.low if side == "low" else lead_c.high}],
-                "title": f"{direction.title()} {pool_label} SMT at {t_ny} ET — {smt_detail}",
+                "title": alert_title,
                 "tv_symbol": meta["tv_symbol"],
                 "tv_url": meta["tv_url"],
                 "candles": _mini_candles(lead_bars),
@@ -1458,8 +1483,12 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
             else:
                 item["telegram_sent"] = True
             if aid not in existing_ids:
-                _STAGE_ALERTS_HISTORY.insert(0, item)
+                _STAGE_ALERTS_HISTORY.append(item)
                 existing_ids.add(aid)
+        _STAGE_ALERTS_HISTORY.sort(
+            key=lambda x: (str(x.get("timestamp") or ""), str(x.get("id") or "")),
+            reverse=True,
+        )
         del _STAGE_ALERTS_HISTORY[50:]
         payload = {
             "alerts": list(_STAGE_ALERTS_HISTORY),
@@ -1468,6 +1497,9 @@ def scan_stage_alerts(force_refresh: bool = False) -> dict[str, Any]:
         _STAGE_ALERTS_CACHE["ts"] = now_ts
         _STAGE_ALERTS_CACHE["payload"] = payload
 
+    newly_triggered.sort(
+        key=lambda x: (str(x.get("timestamp") or ""), str(x.get("id") or "")),
+    )
     for item in newly_triggered:
         log("alerts_agent", "SIGNAL", f"{item['tag']}: {item['title']}")
         threading.Thread(
